@@ -9,7 +9,9 @@ and is discarded when the session is replaced.
 """
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 import json
+import math
 import re
 import time
 from urllib.parse import urlencode, urlsplit
@@ -28,10 +30,28 @@ BOOTSTRAP_TIMEOUT_MS = 15_000
 
 class CostReadError(GuardError):
     """Safe client-owned message and stable code; no server text or headers."""
-    def __init__(self, message, *, reason_code, retryable=False):
+    def __init__(self, message, *, reason_code, retryable=False, retry_after=None):
         super().__init__(message)
         self.reason_code = reason_code
         self.retryable = bool(retryable)
+        self.retry_after_seconds = retry_after
+
+
+def read_retry_after(value, *, now=None):
+    if not isinstance(value, str) or len(value) > 128:
+        return None
+    try:
+        value = value.strip()
+        if re.fullmatch(r'[0-9]+', value):
+            seconds = int(value)
+        else:
+            stamp = parsedate_to_datetime(value)
+            if stamp.tzinfo is None:
+                return None
+            seconds = math.ceil(stamp.timestamp() - (time.time() if now is None else now))
+        return min(2_147_483, max(0, seconds))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
 
 
 def is_cost_endpoint(url):
@@ -43,10 +63,10 @@ def is_cost_endpoint(url):
         return False
 
 
-def normalize_cost_scope(tracking_ids):
+def normalize_cost_scope(tracking_ids, *, max_keys=200):
     """An explicit empty scope must never turn into an account-wide query."""
     if (not isinstance(tracking_ids, (list, tuple, set, frozenset))
-            or not 0 < len(tracking_ids) <= 200
+            or not 0 < len(tracking_ids) <= max_keys
             or any(not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,200}', key)
                    or key.lower().startswith('sk-') for key in tracking_ids)
             or len(set(tracking_ids)) != len(tracking_ids)):
@@ -240,7 +260,8 @@ class ConsoleCostReader:
                 raise CostReadError('费用接口发生跳转，未发送后续请求，请重新登录。', reason_code='REDIRECT_REJECTED')
             if response.status != 200:
                 raise CostReadError('费用接口返回错误，本次没有更新费用。', reason_code='HTTP_ERROR',
-                                    retryable=response.status == 429 or response.status >= 500)
+                                    retryable=response.status == 429 or response.status >= 500,
+                                    retry_after=read_retry_after(response.headers.get('retry-after')))
             length = response.headers.get('content-length')
             if length is not None and (not length.isdigit() or int(length) > MAX_BODY_BYTES):
                 raise CostReadError('费用响应大小不符合读取限制，未更新费用。', reason_code='RESPONSE_TOO_LARGE')

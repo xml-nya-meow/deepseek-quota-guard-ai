@@ -23,6 +23,13 @@ class Response:
 
 
 class HTTPReaderTests(unittest.TestCase):
+    def test_retry_after_uses_delta_or_http_date_and_handles_malformed_values(self):
+        from quota_guard.platform_http import read_retry_after
+        self.assertEqual(read_retry_after('42'), 42)
+        self.assertEqual(read_retry_after('Thu, 01 Jan 1970 00:01:00 GMT', now=20), 40)
+        self.assertIsNone(read_retry_after('please retry'))
+        self.assertIsNone(read_retry_after(None))
+
     def setUp(self):
         self.events = []
         self.api = Mock(spec=['get'])

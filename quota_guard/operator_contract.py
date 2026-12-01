@@ -8,7 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 MAX_STRING = 4000
-MODEL_TOOLS = ('act_on_node', 'handle_dialog', 'poll_action', 'report_blocker')
+MODEL_TOOLS = ('act_on_node', 'handle_dialog', 'poll_action', 'report_blocker', 'reopen_fee_page')
 
 
 def object_schema(properties=None, required=None):
@@ -39,6 +39,7 @@ TOOL_SCHEMAS = {
                             _args('type', value=True), _args('select', value=True)]},
     'handle_dialog': {'oneOf': [_args('accept', text=True), _args('dismiss')]},
     'poll_action': object_schema(),
+    'reopen_fee_page': object_schema(),
     'read_evidence': object_schema(),
     'report_blocker': object_schema({'reason': string_schema()}, ['reason']),
 }
@@ -60,7 +61,7 @@ def compile_action_schema(observation):
         branches.append(_branch('handle_dialog', _args('dismiss', refs=refs)))
     elif not pending:
         nodes = [n for n in observation.get('nodes', [])
-                 if isinstance(n.get('ref'), str) and n['ref'] and not n.get('disabled')]
+                 if isinstance(n.get('ref'), str) and n['ref'] and not n.get('disabled') and not n.get('date_already_set')]
         refs = list(dict.fromkeys(n['ref'] for n in nodes))
         if refs:
             branches.append(_branch('act_on_node', _args('click', refs=refs)))
@@ -73,6 +74,8 @@ def compile_action_schema(observation):
             if candidates:
                 branches.append(_branch('act_on_node', _args(action, refs=candidates, value=True)))
     branches.append(_branch('poll_action', object_schema()))
+    if observation.get('can_reopen_fee_page') is True and not dialog and not pending:
+        branches.append(_branch('reopen_fee_page', object_schema()))
     branches.append(_branch('report_blocker', deepcopy(TOOL_SCHEMAS['report_blocker'])))
     return {'oneOf': branches}
 

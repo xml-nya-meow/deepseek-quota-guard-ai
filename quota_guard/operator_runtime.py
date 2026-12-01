@@ -242,11 +242,14 @@ def build_messages(task, observation, previous, *, read_observation='flat'):
     public = {key: observation.get(key) for key in ('observation_ref', 'document_epoch', 'url', 'page_text',
               'nodes', 'dialog', 'action_state', 'readiness')}
     try:
-        if read_observation == 'table' and task['kind'] == 'READ' and not public['dialog']:
+        if (observation.get('focused_inventory') or read_observation == 'table' and task['kind'] == 'READ') and not public['dialog']:
             _public_table_observation(public, observation.get('table_layout'))
         location = urllib.parse.urlsplit(public.get('url') or '')
         public['url'] = urllib.parse.urlunsplit((location.scheme, location.netloc, location.path, '', ''))
         selected_task = {key: task[key] for key in ('kind', 'target_id', 'target_ids', 'instruction', 'date_range') if key in task}
+        if observation.get('can_reopen_fee_page') is True and task['kind'] == 'READ':
+            selected_task['recovery'] = ('You may reopen the current usage page once to recover a stale view. '
+                                         'If identity, login or the billing category is unclear, report the blocker.')
         history = []
         for old in previous[-4:]:
             action = old.get('action', {}); result = old.get('result', {})
@@ -350,8 +353,8 @@ class _WindowsServer:
 class OperatorRuntime:
     """One resident inference process, one active decision, fresh task inputs.
 
-    close/timeout makes this object permanently stopped. A subsequent explicit
-    management session creates another object; there is no implicit retry/restart.
+    Closing this object is final. The owning browser service can replace the
+    engine between operations, after the old process has been reclaimed.
     """
     def __init__(self, assets=None, state_dir=None, emit=None, *, read_observation='flat'):
         if read_observation not in ('flat', 'table'):
@@ -373,6 +376,10 @@ class OperatorRuntime:
                 self.emit(event, **fields)
             except Exception:
                 pass  # Diagnostic sink failure cannot expose model content or change action.
+
+    @property
+    def needs_replacement(self):
+        return self.closed or (self.ready and self._server is not None and self._server.poll() is not None)
 
     def _request(self, path, payload=None, timeout=30):
         if path not in ('/health', '/apply-template', '/tokenize', '/completion'):

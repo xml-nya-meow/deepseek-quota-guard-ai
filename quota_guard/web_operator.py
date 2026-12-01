@@ -13,8 +13,10 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import Error as PlaywrightError
 
+from . import MAX_INVENTORY_KEYS
 from .core import GuardError
 from .platform_http import BASE, COST_PATH, CostReadError, cost_url, normalize_cost_scope, MAX_BODY_BYTES
+from .platform_http import read_retry_after
 from .platform_keys import EDIT_URL, DeleteTarget
 from .operator_contract import MODEL_TOOLS, validate_action, public_ready
 from .operator_runtime import OperatorError
@@ -169,6 +171,8 @@ class OperatorRequestGate:
         self.last_rejection = None
         self.response = None
         self.response_error = None
+        self.retry_after_seconds = None
+        self.response_retryable = False
         self.write_completed = False
         self.model_action_started = False
         self._write_request = None
@@ -300,6 +304,8 @@ class OperatorRequestGate:
             if response.status in (401, 403):
                 self.response_error = 'AUTH_REQUIRED';return
             if response.status != 200:
+                self.response_retryable = response.status == 429 or response.status >= 500
+                self.retry_after_seconds = read_retry_after(response.headers.get('retry-after'))
                 self.response_error = 'HTTP_ERROR';return
             if response.headers.get('content-type', '').partition(';')[0].strip().lower() != 'application/json':
                 raise ValueError('media type')
@@ -375,7 +381,9 @@ _OBSERVE_JS = r"""(includeTables = false) => {
   const main=document.querySelector('main,[role=main]')||document.body;
   const snapshot={nodes,page_text:text(modal||main),readiness:{document_state:document.readyState,main_present:!!main,
    busy:!!document.querySelector('[aria-busy=true],[role=progressbar]'),content_ready:!!main&&main.children.length>0}};
-  if (!includeTables) return snapshot;
+  // Large lists need row/column structure even in the default compact model mode.
+  if (!includeTables && !Array.from((modal || main).querySelectorAll('tbody')).some(body => body.rows.length > 3))
+    return snapshot;
 
   // Only present visible text outside nested tables. Cells are described once in
   // document order. No task, desired ID or backend inventory enters this observer.
@@ -448,6 +456,57 @@ def _row_evidence(layout, index):
             if index in row['control_indices']:
                 return table['headers'], row['cells']
     return None
+
+
+def _focus_large_inventory(observation, task):
+    """Search public Tracking ID cells; leave global navigation and all matching rows available."""
+    layout = observation.get('table_layout')
+    if not layout or not any(len(table['rows']) > 3 for table in layout['tables']):
+        return observation
+    target_ids = set(task.get('target_ids') or [task['target_id']])
+    hidden = set()
+    tables = []
+    for table in layout['tables']:
+        headings = table['headers'][-1] if table['headers'] else []
+        columns = [i for i, name in enumerate(headings) if name.strip().casefold() == 'tracking id']
+        if len(columns) != 1 or len(table['rows']) <= 3:
+            tables.append(table)
+            continue
+        index = columns[0]
+        rows = []
+        for row in table['rows']:
+            cell = row['cells'][index] if index < len(row['cells']) else ''
+            tokens = re.findall(r'[A-Za-z0-9_.:-]+', cell)
+            if target_ids.intersection(tokens):
+                rows.append(row)
+            else:
+                hidden.update(row['control_indices'])
+        tables.append({**table, 'rows': rows})
+    if not hidden and all(len(t['rows']) == len(old['rows']) for t, old in zip(tables, layout['tables'])):
+        return observation
+    visible = [i for i in range(len(observation['nodes'])) if i not in hidden]
+    remap = {old: new for new, old in enumerate(visible)}
+    tables = [{**table, 'rows': [
+        {**row, 'control_indices': [remap[i] for i in row['control_indices']]} for row in table['rows']
+    ]} for table in tables]
+    return {**observation, 'focused_inventory': True, 'page_text': layout['page_text'],
+            'nodes': [observation['nodes'][i] for i in visible],
+            'table_layout': {**layout, 'tables': tables,
+                             'outside_contexts': [layout['outside_contexts'][i] for i in visible]}}
+
+
+def _mark_completed_date_fields(observation, requested):
+    """Keep a correctly set date visible while avoiding another no-op fill."""
+    fields = {'start date': 'start_date', '开始日期': 'start_date', '起始日期': 'start_date',
+              'end date': 'end_date', '结束日期': 'end_date', '截止日期': 'end_date'}
+    nodes = []
+    for node in observation['nodes']:
+        endpoint = fields.get(node['text'].strip().casefold())
+        if (node.get('tag') == 'input' and node.get('input_type') in ('text', 'date', '')
+                and endpoint is not None and node.get('value') == requested[endpoint]):
+            node = {**node, 'date_already_set': True}
+        nodes.append(node)
+    return {**observation, 'nodes': nodes}
 
 
 class WebOperator:
@@ -593,6 +652,8 @@ class WebOperator:
         self.page.on('framenavigated',self._navigation_callback)
         self.history = []
         include_tables = task['kind'] == 'READ' and getattr(self.runtime, 'read_observation', 'flat') == 'table'
+        offer_recovery = False
+        reopened = False
         try:
             with gate:
                 self.stage('正在准备费用页面' if task['kind']=='READ' else '正在准备 Key 管理页面')
@@ -606,7 +667,8 @@ class WebOperator:
                     if gate.response is not None:return gate.response
                     if gate.response_error:
                         raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
-                                            reason_code=gate.response_error,retryable=gate.response_error!='AUTH_REQUIRED')
+                                            reason_code=gate.response_error, retryable=gate.response_retryable,
+                                            retry_after=gate.retry_after_seconds)
                     if gate.sent:
                         # Never infer again or repeat a click after possible
                         # dispatch. Pump only response/failed events until the
@@ -620,14 +682,40 @@ class WebOperator:
                     if gate.response is not None:return gate.response
                     if gate.response_error:
                         raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
-                                            reason_code=gate.response_error,retryable=gate.response_error!='AUTH_REQUIRED')
+                                            reason_code=gate.response_error, retryable=gate.response_retryable,
+                                            retry_after=gate.retry_after_seconds)
                     self.stage('本地 4B 正在操作读取' if task['kind']=='READ' else '本地 4B 正在操作删除确认')
-                    action = self.runtime.decide(task,observation,self.history,deadline=deadline)
+                    if offer_recovery and not reopened and self.page.url == BASE + '/usage' and not observation['dialog']:
+                        observation['can_reopen_fee_page'] = True
+                    model_view = _focus_large_inventory(observation, task)
+                    if task['kind'] == 'READ':
+                        model_view = _mark_completed_date_fields(model_view, task['date_range'])
+                    action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
                     _remaining(deadline)
                     intent = action.get('arguments',{}).get('action',action.get('tool'))
                     intent = intent if intent in {'click','scroll','type','select','accept','dismiss',
-                                                  'poll_action','report_blocker'} else 'invalid'
+                                                  'poll_action','report_blocker','reopen_fee_page'} else 'invalid'
                     self.emit('operator_model_action',phase=task['kind'],action=intent,step=step)
+                    tool = action.get('tool')
+                    if tool == 'reopen_fee_page':
+                        if (task['kind'] != 'READ' or path != '/usage' or gate.sent or reopened
+                                or self.page.url != BASE + path
+                                or not validate_action(tool, action.get('arguments'), observation)[0]):
+                            raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
+                        reopened = True
+                        self.page.goto(BASE + path, wait_until='domcontentloaded',
+                                       timeout=int(_remaining(deadline, 15) * 1000))
+                        if self.page.url != BASE + path:
+                            raise WebOperatorError('AI_OPERATOR_PAGE_CHANGED')
+                        self.last_action = {'status': 'completed'}
+                        self.history.append({'action': action, 'result': self.last_action, 'phase': task['kind']})
+                        self.emit('operator_read_view_reopened', phase='READ', count=1)
+                        continue
+                    if tool == 'report_blocker' and task['kind'] == 'READ' and not offer_recovery and not observation['dialog']:
+                        offer_recovery = True
+                        self.last_action = {'status': 'failed'}
+                        self.history.append({'action': action, 'result': self.last_action, 'phase': 'READ'})
+                        continue
                     try:
                         result, control = self._action(action,observation,deadline,
                             activate=lambda: setattr(gate,'model_action_started',True))
@@ -636,6 +724,7 @@ class WebOperator:
                         if gate.sent:
                             raise WebOperatorError('AI_OPERATOR_RESULT_UNKNOWN',may_have_submitted=True) from None
                         stale = exc.reason_code == 'AI_OPERATOR_STALE_REFERENCE'
+                        offer_recovery = task['kind'] == 'READ'
                         result={'status':'failed','tool_error':{
                             'code':'STALE_REFERENCE' if stale else 'ACTION_FAILED',
                             'phase':'browser_action','side_effect':'not_started' if stale else 'not_inferred'}}
@@ -695,7 +784,7 @@ class AIConsoleCostReader:
     def prepare(self,page,*,tracking_ids=None):
         if page is not self.page or page.context is not self.context:
             raise CostReadError('AI 操作会话不匹配，请重新登录。',reason_code='AUTH_REQUIRED')
-        normalize_cost_scope(tracking_ids)
+        normalize_cost_scope(tracking_ids, max_keys=MAX_INVENTORY_KEYS)
 
     def read(self,start_date,end_date,*,tracking_ids=None):
         try:

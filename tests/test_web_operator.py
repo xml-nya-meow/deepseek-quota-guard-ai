@@ -262,6 +262,45 @@ class OperatorBrowserTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason_code, 'AI_OPERATOR_STALE_REFERENCE')
         self.assertFalse([e for e in self.platform.events if e['kind']=='cost_read'])
 
+    def test_large_table_prompt_and_actions_match_target_even_on_last_row(self):
+        from quota_guard.web_operator import _focus_large_inventory
+        ids = [f'80000000-0000-0000-0000-{i:012x}' for i in range(100)]
+        self.page.set_content('<main><h1>API keys</h1><table><thead><tr><th>Name</th>'
+                              '<th>Tracking ID</th><th>Action</th></tr></thead><tbody>' +
+                              ''.join(f'<tr><td>Same name</td><td>{i}</td><td><button>Delete</button></td></tr>'
+                                      for i in ids) + '</tbody></table><button>Next page</button></main>')
+        obs = self.operator._observe()
+        task = {'kind': 'DELETE', 'target_id': ids[-1]}
+        view = _focus_large_inventory(obs, task)
+        prompt = build_messages(task, view, [])[1]['content']
+        self.assertLess(len(prompt), 8000)
+        self.assertNotIn(ids[0], prompt)
+        self.assertIn(ids[-1], prompt)
+        self.assertEqual([node['text'] for node in view['nodes']], ['Delete', 'Next page'])
+        self.assertEqual(view['nodes'][0]['ref'], obs['nodes'][99]['ref'])
+        task['target_id'] = 'aaaaaaaa-1111-2222-3333-123456789abc'
+        self.assertEqual([node['text'] for node in _focus_large_inventory(obs, task)['nodes']], ['Next page'])
+
+    def test_model_can_reopen_failed_read_view_once_then_finish_with_verified_cost(self):
+        class RepairReader(ScriptedPublicOperator):
+            stage = 0
+
+            def decide(self, task, observation, history, *, deadline):
+                self.stage += 1
+                if self.stage == 1:
+                    return {'tool': 'report_blocker', 'arguments': {'reason': 'stale usage view'}}
+                if self.stage == 2:
+                    if not observation.get('can_reopen_fee_page'):
+                        raise AssertionError('expected read-only recovery choice')
+                    return {'tool': 'reopen_fee_page', 'arguments': {}}
+                return super().decide(task, observation, history, deadline=deadline)
+
+        self.operator.runtime = RepairReader()
+        result = self.operator.read_cost(self.platform.today, self.platform.today, [self.platform.target_id])
+        self.assertTrue(result)
+        self.assertEqual(len([e for e in self.platform.events if e['kind'] == 'cost_read']), 1)
+        self.assertFalse(self.writes())
+
     def test_table_read_uses_exact_row_handle_through_ordinary_request_gate(self):
         class PublicTableReader:
             read_observation = 'table'
