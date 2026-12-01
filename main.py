@@ -30,15 +30,43 @@ def demo_launcher(root):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', type=Path)
+    parser.add_argument('--batch-reverse', action='store_true',
+                        help='Swap the matched below-budget controls and crossing targets in a batch acceptance run')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--demo', action='store_true', help='Open the full desktop app with a temporary local example account')
     modes.add_argument('--smoke', action='store_true', help='Open then close UI using isolated local test data')
     modes.add_argument('--browser-smoke', action='store_true', help='Check bundled Chromium using about:blank only')
+    modes.add_argument('--batch-operator-acceptance', type=int, choices=(2, 10, 30, 100), metavar='SIZE',
+                       help='Check simultaneous or staggered quota crossings on the offline platform')
     modes.add_argument('--ai-smoke', action='store_true', help='Run one offline teaching case using the bundled model')
     modes.add_argument('--offline-acceptance', action='store_true', help='Check local workflows with synthetic transport in a NEW offline-acceptance-* directory')
     modes.add_argument('--operator-acceptance', action='store_true', help='Run bundled 4B/browser offline acceptance in an explicitly new isolated directory')
     modes.add_argument('--portable-operator-acceptance', action='store_true', help='Check the packaged 4B on synthetic read and quota-crossing cases')
+    modes.add_argument('--unattended-acceptance', action='store_true', help='Run a 24-hour loopback desktop/4B soak in a NEW offline-acceptance-* directory')
+    modes.add_argument('--unattended-smoke', action='store_true', help='Run the short loopback desktop/4B fault scenarios in a NEW offline-acceptance-* directory')
     args = parser.parse_args()
+    if args.batch_reverse and args.batch_operator_acceptance is None:
+        parser.error('--batch-reverse requires --batch-operator-acceptance SIZE.')
+    if args.unattended_acceptance or args.unattended_smoke:
+        if args.data_dir is None:
+            parser.error('The unattended check requires a new explicit --data-dir.')
+        try:
+            from quota_guard.unattended_acceptance import run_unattended_acceptance
+            result = run_unattended_acceptance(args.data_dir, smoke=args.unattended_smoke)
+            return 0 if (result.get('passed') is True and type(result.get('real_requests')) is int
+                         and result['real_requests'] == 0) else 1
+        except Exception:
+            return 1
+    if args.batch_operator_acceptance:
+        if args.data_dir is None:
+            parser.error('Batch acceptance requires a new --data-dir.')
+        from quota_guard.batch_acceptance import run_batch_acceptance
+        try:
+            result = run_batch_acceptance(args.data_dir, args.batch_operator_acceptance, reverse=args.batch_reverse)
+        except Exception:
+            return 1
+        return 0 if (result.get('passed') is True and type(result.get('real_requests')) is int
+                     and result['real_requests'] == 0) else 1
     if args.demo:
         if args.data_dir is not None:
             parser.error('The example always creates its own temporary ledger.')

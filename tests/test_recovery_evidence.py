@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from quota_guard import MAX_INVENTORY_KEYS
 from quota_guard.browser_service import BrowserService
 from quota_guard.core import DataStore, GuardError, Person, TZ
 from quota_guard.recovery_evidence import RECOVERY_SOURCE, validate_recovery_evidence
@@ -51,7 +52,8 @@ class RecoveryEvidenceValidationTests(unittest.TestCase):
                    recovery_value() | {'known_tracking_ids': [TARGET, 'sk-not-a-tracking-id']},
                    recovery_value() | {'known_tracking_ids': [TARGET, 'SK-not-a-tracking-id']},
                    recovery_value() | {'known_tracking_ids': [TARGET, 'bad\nidentity']},
-                   recovery_value() | {'known_tracking_ids': [TARGET] + [f'control-{n:04}' for n in range(200)]}]
+                   recovery_value() | {'known_tracking_ids': [TARGET] +
+                                       [f'control-{n:04}' for n in range(MAX_INVENTORY_KEYS)]}]
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(GuardError):
                 self.validate(value)

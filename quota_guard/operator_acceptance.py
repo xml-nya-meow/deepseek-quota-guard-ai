@@ -86,6 +86,7 @@ def _offline_worker(connection, *, config):
         DeletePermit.consume_for_click=traced_consume
 
     class DisabledRuntime:
+        needs_replacement=False
         def start(self,**unused):pass
         def close(self):pass
         def decide(self,*args,**kwargs):
@@ -96,11 +97,24 @@ def _offline_worker(connection, *, config):
         def decide(self, task, observation, history, *, deadline):
             trace({'kind':'inference_start','phase':task['kind'],'at':time.monotonic()})
             if config.get('no_model'):raise OperatorError('AI_RUNTIME_CLOSED')
+            trigger=config.get('model_exit_trigger')
+            if trigger and Path(trigger).is_file():
+                Path(trigger).unlink()
+                server=self._server
+                _check(server is not None and server.poll() is None, 'OWNED_MODEL_NOT_RUNNING')
+                pid=server.pid
+                server.close()
+                _check(server.poll() is not None, 'OWNED_MODEL_DID_NOT_EXIT')
+                trace({'kind':'owned_model_exit','pid':pid,'at':time.monotonic()})
             started=time.monotonic()
             result=super().decide(task,observation,history,deadline=deadline)
             # Synthetic public controls only, never enabled in normal startup.
-            trace({'kind':'model_action','task':task,'action':result,
-                   'observation':observation,'elapsed':time.monotonic()-started})
+            if config.get('compact_trace'):
+                trace({'kind':'model_action','phase':task['kind'],'tool':result['tool'],
+                       'pid':self._server.pid,'at':time.monotonic(),'elapsed':time.monotonic()-started})
+            else:
+                trace({'kind':'model_action','task':task,'action':result,
+                       'observation':observation,'elapsed':time.monotonic()-started})
             return result
 
     class OfflineBrowserService(service_module.BrowserService):
@@ -121,21 +135,55 @@ def _offline_worker(connection, *, config):
             self.pw=sync_playwright().start()
             self.browser=self.pw.chromium.launch(executable_path=config['chromium'],headless=True,
                 proxy={'server':'http://127.0.0.1:'+str(proxy_socket.getsockname()[1])},
-                args=['--disable-background-networking','--disable-component-update','--no-first-run'],timeout=30000)
+                args=['--disable-background-networking','--disable-component-update','--disable-quic',
+                      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost','--no-first-run'],timeout=30000)
             actual=self.browser.new_context(locale='zh-CN',timezone_id='Asia/Shanghai',service_workers='block')
             proxy=OfflineContext(actual,config['origin'])
             actual._offline_request=proxy.request
             self.context=actual
-            actual.route('**/*',proxy.route_bottom)
-            actual.route_web_socket('**/*',lambda ws: ws.close())
+            blocked_probes=set()
+            probe_page=config['origin']+'/isolated-probe-page'
+            http_probe=config['origin']+'/unrouted-http-probe'
+            ws_probe=config['origin'].replace('http://','ws://',1)+'/unrouted-ws-probe'
+            def routed_http(route, request):
+                if config.get('probe_isolation') and request.url==probe_page:
+                    trace({'kind':'isolation_probe_page_routed'})
+                    route.fulfill(status=200,content_type='text/html',body='<!doctype html><title>Offline check</title>')
+                    return
+                if request.url==http_probe:
+                    blocked_probes.add('http')
+                    trace({'kind':'isolation_probe_http_routed'})
+                proxy.route_bottom(route,request)
+            def blocked_ws(ws):
+                if ws.url==ws_probe:
+                    blocked_probes.add('ws')
+                    trace({'kind':'isolation_probe_ws_routed'})
+                # A routed WebSocket has no server connection unless the
+                # handler calls connect_to_server(). Discard any page frames.
+                ws.on_message(lambda _: None)
+            actual.route('**/*',routed_http)
+            actual.route_web_socket('**/*',blocked_ws)
             self.page=actual.new_page();self.page.set_default_timeout(12000)
-        def _get_operator_runtime(self,*,deadline):
-            if getattr(self,'_operator_runtime',None) is None:
-                runtime_type=TracedRuntime if config.get('trace') else OperatorRuntime
-                self._operator_runtime=(DisabledRuntime() if config.get('no_model') else
+            if config.get('probe_isolation'):
+                # Both canaries address our own loopback HTTP server. Neither
+                # should reach it, even if Chromium bypasses proxies for localhost.
+                trace({'kind':'isolation_probe_begin'})
+                self.page.goto(probe_page,wait_until='domcontentloaded',timeout=5000)
+                trace({'kind':'isolation_probe_page_loaded'})
+                self.page.evaluate("""([http, ws]) => {
+                    fetch(http).catch(() => {});
+                    const socket = new WebSocket(ws);
+                    socket.onopen = () => {socket.send('isolated probe'); socket.close()};
+                }""",[http_probe,ws_probe])
+                until=time.monotonic()+5
+                while blocked_probes!={'http','ws'} and time.monotonic()<until:
+                    self.page.wait_for_timeout(50)
+                _check(blocked_probes=={'http','ws'}, 'OFFLINE_ROUTE_PROBE_MISSING')
+                trace({'kind':'loopback_isolation_checked','intercepted':sorted(blocked_probes)})
+        def _new_operator_runtime(self):
+            runtime_type=TracedRuntime if config.get('trace') else OperatorRuntime
+            return (DisabledRuntime() if config.get('no_model') else
                     runtime_type(assets=config['assets'],state_dir=config['model_state'],emit=self._log))
-            self._operator_runtime.start(deadline=deadline)
-            return self._operator_runtime
         def _create_cost_reader(self,*,deadline):
             # Real Playwright page/context identity; only management GETs use
             # the service's loopback request proxy.
@@ -195,7 +243,7 @@ class _Driver:
             except tk.TclError:pass
 
 
-def _verify_initial_review(app, store, platform, amount):
+def _verify_initial_review(app, store, platform, amount, *, allow_split_reads=False):
     """Check the visible selected row, durable ledger and independent backend."""
     review = app.fee_review
     _check(app.review_tabs.tab(app.review_tabs.select(), 'text') == '费用核对', 'REVIEW_TAB_NOT_SELECTED')
@@ -214,8 +262,8 @@ def _verify_initial_review(app, store, platform, amount):
     _check(not app.observing and not app.automatic and store.current_snapshot_id(), 'REVIEW_ALREADY_ACTIVE')
     truth = platform.snapshot()
     reads = [e for e in truth['events'] if e['kind'] == 'cost_read']
-    _check(len(reads) == 1 and reads[0]['amount'] == amount and
-           reads[0]['ids'] == [platform.target_id], 'FIRST_READ_SCOPE_OR_AMOUNT')
+    _check((allow_split_reads or len(reads)==1) and any(e['amount']==amount for e in reads)
+           and all(e['ids']==[platform.target_id] for e in reads), 'FIRST_READ_SCOPE_OR_AMOUNT')
     _check(truth['keys'] == truth['initial_keys'] and
            not any(e['kind'] == 'post_arrival' for e in truth['events']), 'WRITE_BEFORE_START')
     return {'tab':'费用核对', 'values':values, 'tracking_id':review.target_id.get(),
@@ -228,8 +276,9 @@ def _unknown_checkpoint(app, platform):
     record = app.store.latest_action_record(platform.target_id)
     _check(record and record['status'] == 'unknown_result' and record.get('operation_id'),
            'LOST_RESPONSE_NOT_UNKNOWN')
-    _check(not app.automatic and not app.observing and app.pending_start is None,
-           'UNKNOWN_DID_NOT_STOP_AUTOMATIC_MANAGEMENT')
+    _check(not app.automatic and app.pending_start is None and
+           (not app.observing or app.recovery_operation == record['operation_id']),
+           'UNKNOWN_WRITE_NOT_PAUSED_FOR_ORIGINAL_OPERATION')
     obligations = app.responsibility_gate.registry.open_obligations()
     _check(len(obligations) == 1 and obligations[0]['phase'] == 'possible_send' and
            obligations[0]['receipt']['operation_id'] == record['operation_id'],
@@ -391,6 +440,10 @@ def _one_case(base,case,assets,chromium):
                                 app.login()
                                 driver.idle(60)
                                 _check(app.action_states.get('login') == '待登录', 'RECOVERY_LOGIN_FAILED')
+                            elif app.observing:
+                                # This case exercises the operator's manual report action.
+                                # The unattended soak covers automatic verification separately.
+                                app.stop(quiet=True)
                             recovery.update(_verify_from_report(driver, platform, before))
                         else:
                             app.stop(quiet=True)

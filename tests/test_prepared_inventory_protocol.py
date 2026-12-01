@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock
 from uuid import uuid4
 
+from quota_guard import MAX_INVENTORY_KEYS
 from quota_guard.browser_process import IsolatedBrowserService, _Task
 from quota_guard.core import GuardError
 from quota_guard.revocation_permit import DeletePermit
@@ -74,7 +75,7 @@ class PreparedInventoryPermitTests(unittest.TestCase):
         invalid = [None, 'not-an-inventory', [TARGET], [TARGET, TARGET], [CONTROL, OTHER],
                    [TARGET, 'sk-synthetic-not-a-tracking-id'], [TARGET, 'bad\nidentity'],
                    [TARGET, {'authorization': 'synthetic-private-value'}],
-                   [TARGET] + [f'synthetic-control-{n:03}' for n in range(200)]]
+                   [TARGET] + [f'synthetic-control-{n:03}' for n in range(MAX_INVENTORY_KEYS)]]
         for known in invalid:
             with self.subTest(known=known):
                 permit = DeletePermit(target_tracking_id=TARGET)
@@ -139,7 +140,7 @@ class PreparedInventoryDeliveryTests(unittest.TestCase):
                    inventory() | {'known_tracking_ids': [CONTROL, OTHER]},
                    inventory() | {'known_tracking_ids': [TARGET, 'sk-synthetic-credential']},
                    inventory() | {'known_tracking_ids': [TARGET] +
-                                  [f'synthetic-control-{n:03}' for n in range(200)]}]
+                                  [f'synthetic-control-{n:03}' for n in range(MAX_INVENTORY_KEYS)]}]
         for context in invalid:
             with self.subTest(context=context):
                 service, task, queued = self.pending()

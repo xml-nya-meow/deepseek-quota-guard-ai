@@ -29,3 +29,11 @@
 真实账户的收费和永久撤销交由持有人在收到成品后单独验收。平台账单延迟及在途消费会影响停止时点。程序用于登录后运行期间，平台再次要求本人验证时会提示。Windows 启动服务不属于此版本。
 
 开发回归、冻结便携包的批量用例和 24 小时自然时钟长跑属于三项独立证据。候选包的最终数量、运行时长、最慢目标耗时和异常记录以对应成品报告为准。
+
+维护者复测时，先把 ZIP 完整解压，在包外另建空的 QA 父目录。以下入口使用独立模拟平台和新建账本，路径末级须尚未存在。
+
+| 场景 | 成品启动参数 | 核对结果 |
+| --- | --- | --- |
+| 两个相似名称组互换达线和对照角色 | 分两次运行 `--batch-operator-acceptance 2 --data-dir QA/operator-acceptance-a` 和 `--batch-reverse --batch-operator-acceptance 2 --data-dir QA/operator-acceptance-b` | 分别核对提交的完整 ID、HTTP 及页面的缺席回执，对照组应当互换 |
+| 分批或同时达线 | `--batch-operator-acceptance N --data-dir QA/operator-acceptance-N`，将 N 换成 10、30 或 100 | 10 人分两批，其余同时达线。对照项应保留，结果在各目录的 `result.json` |
+| 故障与跨日 | 短跑用 `--unattended-smoke --data-dir QA/offline-acceptance-smoke`，长跑用 `--unattended-acceptance --data-dir QA/offline-acceptance-day` | 查看 `summary.json` 的最终结论和耗时，长跑须满 86,400 秒且有 UTC+8 跨日费用记录 |

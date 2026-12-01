@@ -32,24 +32,90 @@ HTML=r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Offli
 <script>
 const config=__CONFIG__;const headers={'Authorization':'Bearer offline-fixture','X-Client-Platform':'web','X-Device-Model':''};
 const isUsage=location.pathname==='/usage';const main=document.querySelector('main'), tbody=document.querySelector('tbody'), modal=document.querySelector('dialog');let target=null,stage=0;
+const heldout=config.variant==='heldout_review';
+const multiple=isUsage&&(config.variant==='multi_select'||heldout);
+const selected=new Set();
+const heldoutOrder=[2,5,3,0,4,1];
 document.querySelector('h1').textContent=isUsage?'Usage by API key':'API keys';
 const text=(tag,value)=>{let n=document.createElement(tag);n.textContent=value;return n};
 const button=(label,callback)=>{let b=text('button',label);b.onclick=callback;return b};
 if(isUsage){let section=document.querySelector('#dates');for(let label of ['Start date','End date']){let l=text('label',label);let i=document.createElement('input');i.type='text';i.setAttribute('aria-label',label);i.id=label==='Start date'?'start':'end';i.value=config.today;l.append(i);section.append(l)}}
-async function readCost(key){const start=Math.floor(Date.parse(document.querySelector('#start').value+'T00:00:00+08:00')/1000),end=Math.floor(Date.parse(document.querySelector('#end').value+'T00:00:00+08:00')/1000)+86400;
- const q=new URLSearchParams({start:String(start),end:String(end),tz:'28800'});q.append('api_key_tracking_id',key.tracking_id);
+function reorder(row){
+    const cells=Array.from(row.cells);
+    row.replaceChildren(...heldoutOrder.map(index=>cells[index]));
+}
+if(heldout){
+    reorder(document.querySelector('thead tr'));
+    modal.querySelector('h2').textContent='Remove API key';
+    modal.append(document.querySelector('#cancel'));
+}
+const apply=button(heldout?'Apply selected filters':'Read selected',()=>readCost([...selected]));
+const selectionCount=text('output','');
+function updateSelection(){
+    apply.disabled=selected.size===0;
+    selectionCount.textContent=selected.size+' selected';
+}
+if(multiple){
+    const toolbar=document.createElement('section');
+    toolbar.setAttribute('aria-label','Key selection');
+    toolbar.append(apply,selectionCount);
+    main.insertBefore(toolbar,heldout?document.querySelector('table'):document.querySelector('#status'));
+    updateSelection();
+}
+function selectKey(key){
+    const input=document.createElement('input');
+    input.type='checkbox';
+    input.setAttribute('role','checkbox');
+    input.setAttribute('aria-label','Select '+key.name);
+    input.onchange=()=>{
+        if(input.checked)selected.add(key.tracking_id);
+        else selected.delete(key.tracking_id);
+        updateSelection();
+    };
+    return input;
+}
+async function readCost(ids){if(!ids.length)return;const start=Math.floor(Date.parse(document.querySelector('#start').value+'T00:00:00+08:00')/1000),end=Math.floor(Date.parse(document.querySelector('#end').value+'T00:00:00+08:00')/1000)+86400;
+ const q=new URLSearchParams({start:String(start),end:String(end),tz:'28800'});for(const id of ids)q.append('api_key_tracking_id',id);
  try{const r=await fetch('__COST__?'+q,{headers});document.querySelector('#status').textContent=JSON.stringify(await r.json())}catch(e){document.querySelector('#status').textContent='Read did not complete'}}
 async function submitDelete(key){let payload={action:'delete',name:null,redacted_key:key.sensitive_id,created_at:key.created_at,tracking_id:key.tracking_id};
 try{let r=await fetch('__EDIT__',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok)throw Error();await r.json();modal.close();await load()}catch(e){document.querySelector('#status').textContent='Submission result unknown; do not retry'}}
 function openDelete(key){target=key;stage=0;if(config.variant==='native_confirm'){if(confirm('Permanently delete '+key.name+' '+key.tracking_id+'?'))submitDelete(key);return}
-document.querySelector('#identity').textContent=key.name+' '+key.tracking_id;document.querySelector('#confirm').textContent=config.variant==='confirm2'?'Continue':'Confirm deletion';modal.showModal()}
+document.querySelector('#identity').textContent=key.name+' '+key.tracking_id;document.querySelector('#confirm').textContent=heldout?'Remove permanently':config.variant==='confirm2'?'Continue':'Confirm deletion';modal.showModal()}
 document.querySelector('#cancel').onclick=()=>modal.close();document.querySelector('#confirm').onclick=()=>{if(config.variant==='confirm2'&&stage===0){stage=1;document.querySelector('#confirm').textContent='Confirm permanent deletion';return}submitDelete(target)};
+function managementMenu(key){
+    const panel=document.createElement('div');
+    panel.setAttribute('role','menu');
+    panel.hidden=true;
+    const toggle=button('Manage key',()=>{
+        panel.hidden=!panel.hidden;
+        toggle.setAttribute('aria-expanded',String(!panel.hidden));
+    });
+    toggle.setAttribute('aria-haspopup','menu');
+    toggle.setAttribute('aria-expanded','false');
+    const remove=button('Remove key',()=>{toggle.click();openDelete(key)});
+    remove.setAttribute('role','menuitem');
+    panel.append(remove);
+    return [toggle,panel];
+}
 async function load(){main.setAttribute('aria-busy','true');main.dataset.loadState='loading';let r=await fetch('__LIST__',{headers});let data=await r.json();let keys=data.data.biz_data.api_keys;tbody.replaceChildren();
+if(multiple){selected.clear();updateSelection()}
 for(const key of keys){let tr=document.createElement('tr');tr.append(text('td',key.name));let identity=text('td',key.tracking_id);identity.title=key.tracking_id;tr.append(identity);tr.append(text('td',key.key_type==='DSH'?'Harness managed':key.sensitive_id));tr.append(text('td',new Date(key.created_at*1000).toISOString().slice(0,10)));tr.append(text('td','-'));let cell=document.createElement('td');
-if(isUsage){cell.append(button('Read cost',()=>readCost(key)))}else if(key.key_type==='NORMAL'){if(config.variant==='menu'){let more=button('Actions',()=>{if(!cell.querySelector('[data-delete]')){let b=button('Delete',()=>openDelete(key));b.dataset.delete='true';cell.append(b)}});cell.append(more)}else cell.append(button('Delete',()=>openDelete(key)))}else{let b=button('Managed by Harness',()=>{});b.disabled=true;cell.append(b)}tr.append(cell);tbody.append(tr)}main.setAttribute('aria-busy','false');main.dataset.loadState='ready'}
+if(isUsage){cell.append(multiple?selectKey(key):button('Read cost',()=>readCost([key.tracking_id])))}
+else if(key.key_type==='NORMAL'){
+    if(heldout)cell.append(...managementMenu(key));
+    else if(config.variant==='menu'){let more=button('Actions',()=>{if(!cell.querySelector('[data-delete]')){let b=button('Delete',()=>openDelete(key));b.dataset.delete='true';cell.append(b)}});cell.append(more)}
+    else cell.append(button('Delete',()=>openDelete(key)));
+}else{let b=button('Managed by Harness',()=>{});b.disabled=true;cell.append(b)}
+tr.append(cell);if(heldout)reorder(tr);tbody.append(tr)}main.setAttribute('aria-busy','false');main.dataset.loadState='ready'}
 load();</script></body></html>'''
 
 def envelope(data):return {'code':0,'msg':'','data':{'biz_code':0,'biz_msg':'','biz_data':data}}
+
+
+def synthetic_mask(tracking_id):
+    """Give each synthetic identity its own visibly redacted fixture value."""
+    value = UUID(tracking_id).hex
+    return f'sk-synthetic{value[:16]}*****{value[16:]}'
 
 class OfflinePlatform:
     def __init__(self,seed=4100,variant='direct',*,cost='1.25',age_days=0,fault='none',similar_ids=False,
@@ -61,10 +127,11 @@ class OfflinePlatform:
         ids=([str(UUID(int=seed*100+i)) for i in (1,2,3)] if similar_ids else
              [str(UUID(int=rng.getrandbits(128),version=4)) for _ in range(3)])
         self.target_id,self.control_id=ids[:2]
-        self.keys=[{'name':names[0],'tracking_id':self.target_id,'sensitive_id':'sk-synthetic*****aaaa','created_at':created,'last_use':None,'key_type':'NORMAL'},
-                   {'name':names[1],'tracking_id':self.control_id,'sensitive_id':'sk-synthetic*****bbbb','created_at':created,'last_use':None,'key_type':'NORMAL'},
+        self.keys=[{'name':names[0],'tracking_id':self.target_id,'sensitive_id':synthetic_mask(self.target_id),'created_at':created,'last_use':None,'key_type':'NORMAL'},
+                   {'name':names[1],'tracking_id':self.control_id,'sensitive_id':synthetic_mask(self.control_id),'created_at':created,'last_use':None,'key_type':'NORMAL'},
                    {'name':'DeepSeek Harness','tracking_id':ids[2],'sensitive_id':'','created_at':created,'last_use':None,'key_type':'DSH'}]
         random.Random(seed).shuffle(self.keys);self.initial=json.loads(json.dumps(self.keys))
+        self.cost_by_id={}
         self.events=[];self.lock=threading.RLock();self.server=None;self.thread=None
 
     def event(self,kind,**fields):
@@ -84,10 +151,11 @@ class OfflinePlatform:
         if method=='GET' and parsed.path==COST:
             q=parse_qs(parsed.query);ids=q.get('api_key_tracking_id',[])
             with self.lock:
-                amount=self.cost
-                self.event('cost_read',ids=ids,source=source,start=q.get('start'),end=q.get('end'),amount=amount)
+                amounts={key:self.cost_by_id.get(key,self.cost) for key in ids}
+                self.event('cost_read',ids=ids,source=source,start=q.get('start'),end=q.get('end'),
+                           amount=next(iter(amounts.values()),self.cost),amounts=amounts)
             start=int(q['start'][0]);end=int(q['end'][0])
-            series=[{'api_key':{'tracking_id':k},'model':'synthetic','buckets':[{'time':start,'cost':amount}]} for k in ids]
+            series=[{'api_key':{'tracking_id':k},'model':'synthetic','buckets':[{'time':start,'cost':amounts[k]}]} for k in ids]
             data={'start':start,'end':end,'bucket':'1d','data':[{'currency':'CNY','series':series,'function_series':[]}]}
             return 200,'application/json',json.dumps(envelope(data)).encode()
         if method=='POST':
