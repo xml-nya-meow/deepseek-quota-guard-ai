@@ -1,0 +1,221 @@
+{
+  "version": "0.2.0a3.dev4",
+  "source_commit": "a7d4b7e219ee7f74782a45e198fd4ad3aed89614",
+  "build_id": "code-sha256-fccfb0e5eda4d86be24c06508a0a912002cd7ebb40e9f34171178167e5e2cca6",
+  "executable_sha256": "b5332da525aac9d792bb244aec7880694d99d7c74d36ea314cc0cbe36f0f7259",
+  "archive": {
+    "passed": true,
+    "zip_sha256": "141ec89ab06b27a16da7fa15a21a9bb9039485f1d5baec530c6b8256d24d52f5",
+    "zip_bytes": 3232483187,
+    "all_files_sha256": "7f679839fc9b4fed3a57f270b32fec677b3feded083790a9db3525505f265274",
+    "file_count": 1556,
+    "source_bytes": 3696828435,
+    "browser_files_compared": 314
+  },
+  "packaged_checks": {
+    "smoke": {
+      "seconds": 1.984,
+      "evidence": {
+        "passed": true,
+        "callback_errors": 0
+      }
+    },
+    "browser-smoke": {
+      "seconds": 1.672,
+      "evidence": {
+        "browser_started": true,
+        "version": "156.0.8078.4"
+      }
+    },
+    "ai-smoke": {
+      "seconds": 1.547,
+      "evidence": {
+        "model_ran": true,
+        "topics": [
+          "harness_managed",
+          "read_only_check",
+          "target_identity"
+        ]
+      }
+    },
+    "offline-acceptance": {
+      "seconds": 8.25,
+      "evidence": {
+        "schema": 1,
+        "version": "0.2.0a3.dev4",
+        "passed": true,
+        "transport": "synthetic",
+        "cases": [
+          "gui_template_import_sparse_rows",
+          "cooperative_close_cancels_timers",
+          "reopen_keeps_import_and_preferences",
+          "reopen_resumes_original_membership_plan_without_send",
+          "positive_quota_automatic_synthetic_send_once",
+          "under_quota_force_synthetic_send_once"
+        ],
+        "real_requests": 0,
+        "send_boundary_checks": 2
+      }
+    },
+    "portable-operator-acceptance": {
+      "seconds": 251.609,
+      "evidence": {
+        "passed": true,
+        "cases": {
+          "read-only-fee-review": {
+            "fee_queries": 1,
+            "revocation_requests": 0
+          },
+          "positive-quota-crossing": {
+            "fee_queries": 2,
+            "revocation_requests": 1
+          },
+          "response-drop-restart": {
+            "fee_queries": 2,
+            "revocation_requests": 1
+          }
+        },
+        "exe_sha256": "b5332da525aac9d792bb244aec7880694d99d7c74d36ea314cc0cbe36f0f7259"
+      }
+    }
+  },
+  "extracted_executable_short_fault_run": {
+    "duration_seconds": 256.281,
+    "clean_shutdown": true,
+    "faults": [
+      {
+        "fault": "disconnected",
+        "automatic_recovery_seconds": 22.578
+      },
+      {
+        "fault": "429",
+        "automatic_recovery_seconds": 38.469
+      },
+      {
+        "fault": "503",
+        "automatic_recovery_seconds": 37.562
+      },
+      {
+        "fault": "dom_reorder",
+        "automatic_recovery_seconds": 16.782
+      },
+      {
+        "fault": "model_exit",
+        "automatic_recovery_seconds": 29.688
+      }
+    ],
+    "checks": {
+      "requests_received": 1,
+      "backend_deletions": 1,
+      "fresh_absence_receipts": 2,
+      "saved_spending": "1.05",
+      "operation_states": [
+        "pending",
+        "requested",
+        "unknown_result",
+        "absent_verified"
+      ],
+      "audit_records_reconciled": 12,
+      "crossing_to_apply_seconds": 72.531,
+      "apply_to_first_absence_seconds": 1.266,
+      "completed_read_gap_seconds": {
+        "count": 6,
+        "p50": 22.609,
+        "p95": 38.469,
+        "maximum": 38.469
+      },
+      "retained_diagnostic_collection_seconds": {
+        "count": 12,
+        "p50": 15.594,
+        "p95": 28.985,
+        "maximum": 28.985
+      },
+      "model_decision_seconds": {
+        "count": 13,
+        "p50": 13.5,
+        "p95": 17.531,
+        "maximum": 17.531
+      },
+      "query_dates_utc8": [
+        "2026-12-01"
+      ],
+      "applied_dates_utc8": [
+        "2026-12-01"
+      ]
+    }
+  },
+  "local_windows_regression": {
+    "tests": 1485,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "elapsed_seconds": 741.935,
+    "ttk_theme_changed_messages_at_teardown": 17,
+    "invalid_command_name_messages": 0
+  },
+  "github_windows_regression": {
+    "job": "https://github.com/xml-nya-meow/deepseek-quota-guard-ai/actions/runs/46597815865/job/142471227322",
+    "tests": 1485,
+    "passed": 1480,
+    "skipped": 5,
+    "failures": 0,
+    "errors": 0,
+    "elapsed_seconds": 1231.024,
+    "skip_reason": "This volume has no shorter existing 8.3 alias"
+  },
+  "extracted_batch_role_swaps": [
+    {
+      "variant": "direct",
+      "reverse": false,
+      "passed": true,
+      "targets": 2,
+      "writes": 2,
+      "permits": 2,
+      "cross_to_fee": {
+        "p50": 36.953,
+        "p95": 49.578,
+        "max": 49.578
+      },
+      "fee_to_write": {
+        "p50": 79.781,
+        "p95": 122.234,
+        "max": 122.234
+      },
+      "write_to_verified": {
+        "p50": 1.438,
+        "p95": 2.36,
+        "max": 2.36
+      },
+      "max_cross_to_verified_seconds": 174.172,
+      "network_isolation": true,
+      "real_requests": 0
+    },
+    {
+      "variant": "direct",
+      "reverse": true,
+      "passed": true,
+      "targets": 2,
+      "writes": 2,
+      "permits": 2,
+      "cross_to_fee": {
+        "p50": 23.719,
+        "p95": 60.656,
+        "max": 60.656
+      },
+      "fee_to_write": {
+        "p50": 63.437,
+        "p95": 80.219,
+        "max": 80.219
+      },
+      "write_to_verified": {
+        "p50": 1.281,
+        "p95": 3,
+        "max": 3
+      },
+      "max_cross_to_verified_seconds": 142.156,
+      "network_isolation": true,
+      "real_requests": 0
+    }
+  ],
+  "real_platform": "not_tested"
+}
