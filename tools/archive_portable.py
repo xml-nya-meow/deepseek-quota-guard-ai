@@ -1,5 +1,6 @@
 """Publish a new ZIP64 only after an independent extraction and SHA-256 comparison."""
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,13 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build import validate_bundle
+
+
+ARCHIVE_ROOT = 'DeepSeekQuotaGuardAI'
+
+
+def _windows_length(path):
+    return len(os.fspath(path).encode('utf-16-le')) // 2
 
 
 def _plain(path):
@@ -50,9 +58,9 @@ def _compare(label, actual, expected):
 
 def _write_zip(path, root, entries):
     with ZipFile(path, 'w', compression=ZIP_DEFLATED, allowZip64=True) as output:
-        output.write(root, root.name + '/')
+        output.write(root, ARCHIVE_ROOT + '/')
         for name, source in sorted(entries.items()):
-            target = root.name + '/' + name
+            target = ARCHIVE_ROOT + '/' + name
             if name.endswith('/'):
                 output.write(source, target)
             else:
@@ -85,10 +93,13 @@ def archive_portable(bundle, reference_browser, archive, evidence):
         raise ValueError('Expected a frozen candidate directory with its executable and BUILD-INFO.json.')
 
     evidence.mkdir()
-    report = {'passed':False, 'archive':str(archive), 'extracted_bundle':str(evidence/bundle.name),
+    extracted_root = evidence/ARCHIVE_ROOT
+    report = {'passed':False, 'archive':str(archive), 'extracted_bundle':str(extracted_root),
               'reference_browser':str(reference_browser), 'stage':'validate_bundle'}
     try:
         entries = _inventory(bundle)
+        longest = max((extracted_root/name for name in entries), key=_windows_length)
+        report.update(longest_extracted_path=str(longest), longest_extracted_path_utf16_units=_windows_length(longest))
         validate_bundle(bundle)
         prefix = '_internal/browser-runtime/'
         browser_entries = _inventory(reference_browser)
@@ -104,16 +115,27 @@ def archive_portable(bundle, reference_browser, archive, evidence):
             report['stage'] = 'check_zip_and_extract'
             with ZipFile(temporary) as zipped:
                 names = zipped.namelist()
-                expected = {bundle.name + '/' + name for name in entries} | {bundle.name + '/'}
+                expected = {ARCHIVE_ROOT + '/' + name for name in entries} | {ARCHIVE_ROOT + '/'}
                 if len(names) != len(set(names)):
                     raise ValueError('Duplicate ZIP member.')
                 _compare('ZIP members', set(names), expected)
                 bad = zipped.testzip()
                 if bad is not None:
                     raise ValueError(f'ZIP CRC failed: {bad}')
-                zipped.extractall(evidence)
+                try:
+                    zipped.extractall(evidence)
+                except OSError as exc:
+                    # Some Windows APIs surface MAX_PATH as ENOENT instead of
+                    # ERROR_FILENAME_EXCED_RANGE. Do not reject a long name preemptively.
+                    missing_long_path = (os.name == 'nt' and exc.errno == errno.ENOENT and exc.filename
+                                         and _windows_length(exc.filename) >= 260)
+                    if getattr(exc, 'winerror', None) == 206 or missing_long_path:
+                        raise OSError(f'{exc}. Windows extraction failed on a long path. '
+                                      f'Longest destination ({_windows_length(longest)} UTF-16 units): {longest}. '
+                                      'Retry with a shorter, new --evidence directory.') from exc
+                    raise
             report['stage'] = 'compare_extracted_files'
-            extracted = _inventory(evidence/bundle.name)
+            extracted = _inventory(extracted_root)
             _compare('Extracted paths', set(extracted), set(_inventory(bundle)))
             manifest = hashlib.sha256()
             files = source_bytes = browser_files = 0
