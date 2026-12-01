@@ -156,7 +156,8 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
     current = []
     # Scheduling hints for failed reads carry no amounts, receipts or authority.
     retry_turns = {} if retry_turns is None else retry_turns
-    sequence = max(prior.get('sequence', 0), max(retry_turns.values(), default=0))
+    sequence = prior.get('sequence', 0)
+    first_turn = max(sequence, max(retry_turns.values(), default=0))
     missing = {}
     for key, period in sorted(periods.items()):
         saved = prior.get('records', {}).get(key, {})
@@ -204,11 +205,12 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
         # During backfill, sample current intervals regularly as well. Once a
         # complete total is within reach, give its live interval two of three
         # turns. On a slow machine the rotation continues in the next process.
-        live_turn = sequence % 3 != 1 if ready_index is not None else sequence % 3 == 0
+        turn = first_turn + ordinal - 1
+        live_turn = turn % 3 != 1 if ready_index is not None else turn % 3 == 0
         live = bool(current) and (not have_history or live_turn)
         if live:
             _, key, start, end = current.pop(ready_index if ready_index is not None else 0)
-        elif oldest_verified is not None and (not history or sequence % 12 < 3):
+        elif oldest_verified is not None and (not history or turn % 12 < 3):
             _, key, start, end = oldest_verified
             oldest_verified = None
         else:
@@ -221,7 +223,7 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
             amounts, digest = _read_segment(reader, start, end, (key,))
         except CostReadError as exc:
             if exc.retryable:
-                retry_turns[slot] = sequence + 1
+                retry_turns[slot] = turn + 1
             raise
         retry_turns.pop(slot, None)
         amount = amounts.get(key)

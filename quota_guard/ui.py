@@ -3030,7 +3030,7 @@ class App:
             elif present and (not continuing or previous.get('read_only')):
                 detail = '只读核实已完成，原 Tracking ID 仍在平台列表中。'
             elif present:
-                detail = '本次核实时原 Key 仍存在，原撤销请求以后仍可能生效；继续保留原操作责任。'
+                detail = '本次核实时原 Key 仍存在。列表存在不代表 Key 可调用；原撤销请求以后仍可能生效，继续保留原操作责任。'
             else:
                 detail = '本次只读观察未能确认目标是否存在，保留原记录。'
             if not audit_recorded:
