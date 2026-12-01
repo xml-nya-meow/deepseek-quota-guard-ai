@@ -1,5 +1,5 @@
 DeepSeek 额度管理器　Windows x64 完整体验版
-版本 0.2.0a3.dev4
+版本 0.2.0a3.dev5
 
 打开方式
 将 ZIP 完整解压到较浅的可写目录，进入 DeepSeekQuotaGuardAI 文件夹，双击 DeepSeekQuotaGuardAI.exe。主程序、Chromium 浏览器、4B 网页操作模型和 0.5B 诊断模型都在这个目录里，首次启动无需安装依赖或下载模型。

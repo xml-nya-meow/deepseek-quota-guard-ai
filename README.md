@@ -1,6 +1,6 @@
 # DeepSeek 额度管理 · 内置 4B 网页操作版
 
-**Windows 桌面候选版 `0.2.0a3.dev4`。** 解压后双击 `DeepSeekQuotaGuardAI.exe`，填表、登录、读取费用，在“费用核对”确认后开启自动管理。随包提供 Chromium、本地 4B 网页操作模型和 0.5B 诊断模型。[使用说明](docs/desktop-quickstart.txt)
+**Windows 桌面候选版 `0.2.0a3.dev5`。** 解压后双击 `DeepSeekQuotaGuardAI.exe`，填表、登录、读取费用，在“费用核对”确认后开启自动管理。随包提供 Chromium、本地 4B 网页操作模型和 0.5B 诊断模型。[使用说明](docs/desktop-quickstart.txt)
 
 请把 ZIP 完整解压到较浅的可写目录，然后打开包内的 `DeepSeekQuotaGuardAI` 文件夹。如果 Windows 解压 Chromium 时提示路径过长或找不到文件，请缩短解压位置后重新解压。
 
