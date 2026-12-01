@@ -6,6 +6,7 @@ it never repairs a model-selected target or creates a replacement request.
 """
 from __future__ import annotations
 
+from collections import Counter
 from decimal import Decimal
 import json
 import re
@@ -409,8 +410,11 @@ _OBSERVE_JS = r"""(includeTables = false) => {
    window.__quotaOperatorNodes.push(el);
    const checkbox = tag==='input' && type==='checkbox';
    const checked = checkbox ? (el.indeterminate ? 'mixed' : el.checked) : el.getAttribute('aria-checked');
+   const expanded = el.getAttribute('aria-expanded'), popup = el.getAttribute('aria-haspopup');
    nodes.push({tag,role:el.getAttribute('role')||(checkbox?'checkbox':tag==='a'?'link':tag==='select'?'combobox':tag==='input'?'textbox':'button'),
      ...(checked===null ? {} : {checked:checked==='true' ? true : checked==='false' ? false : checked}),
+     ...(['true','false'].includes(expanded) ? {expanded:expanded==='true'} : {}),
+     ...(['menu','listbox','tree','grid','dialog','true'].includes(popup) ? {has_popup:popup} : {}),
      text:label,context,input_type:type,disabled:!!el.disabled||el.getAttribute('aria-disabled')==='true',
      value:!checkbox&&(tag==='input'||tag==='select')?scrub(el.value):null,
      options:tag==='select'?Array.from(el.options).map(o=>({value:scrub(o.value),text:scrub(o.text)})):null});}
@@ -564,6 +568,74 @@ def _mark_completed_date_fields(observation, requested):
     return {**observation, 'nodes': nodes}
 
 
+def _page_commands(observation, *, disabled):
+    """Visible, named buttons outside table rows, independent of DOM order."""
+    rows = {i for table in observation.get('table_layout', {}).get('tables', [])
+            for row in table['rows'] for i in row['control_indices']}
+    buttons = [n for i, n in enumerate(observation['nodes'])
+               if i not in rows and n.get('role') == 'button' and n.get('text')]
+    names = Counter(n['text'] for n in buttons)
+    return {n['text'] for n in buttons if names[n['text']] == 1 and n.get('disabled') is disabled}
+
+
+def _scoped_checkboxes(observation, requested_ids):
+    """Match an unambiguous row control to a complete, requested Tracking ID."""
+    matches = {}
+    for table in observation.get('table_layout', {}).get('tables', []):
+        headings = table['headers'][-1] if table['headers'] else []
+        columns = [i for i, heading in enumerate(headings) if heading.strip().casefold() == 'tracking id']
+        if len(columns) != 1:
+            continue
+        names = [i for i, heading in enumerate(headings) if heading.strip().casefold() in
+                 ('name', 'key name', '名称', '名稱')]
+        for row in table['rows']:
+            if columns[0] >= len(row['cells']) or len(row['control_indices']) != 1:
+                continue
+            node = observation['nodes'][row['control_indices'][0]]
+            ids = set(_FULL_ID.findall(row['cells'][columns[0]]))
+            if node.get('role') == 'checkbox' and len(ids) == 1 and ids.issubset(requested_ids):
+                key = ids.pop()
+                label = node.get('text', '').casefold()
+                name = row['cells'][names[0]].strip() if len(names) == 1 and names[0] < len(row['cells']) else ''
+                name_match = name and re.search(r'(?<![a-z0-9])' + re.escape(name.casefold()) + r'(?![a-z0-9])', label)
+                if key.casefold() in _FULL_ID.findall(label) or name_match:
+                    matches[node['ref']] = key
+    occurrences = Counter(matches.values())
+    return {ref: key for ref, key in matches.items() if occurrences[key] == 1}
+
+
+def _preserve_read_selection(observation, checkboxes, history):
+    """Preserve a row selection the model made and the fresh page confirms."""
+    if not history or not checkboxes:
+        return observation
+    selected = set()
+    enabled = _page_commands(observation, disabled=False)
+    just_cleared = None
+    for step in history:
+        previous_clear, just_cleared = just_cleared, None
+        control = step.get('observed_control') or {}
+        if (step.get('action', {}).get('arguments', {}).get('action') != 'click'
+                or step.get('result', {}).get('status') != 'completed' or not control.get('row_tracking_id')
+                or control.get('document_epoch') != observation['document_epoch']):
+            continue
+        selector = (control['row_tracking_id'], control.get('text'))
+        if control.get('checked') is True:
+            just_cleared = selector
+        # Some forms always enable submission. Also recognize an observed
+        # uncheck / recheck of the same row with no intervening action.
+        elif control.get('checked') is False and (selector == previous_clear
+                or enabled.intersection(control.get('disabled_page_commands', []))):
+            selected.add(selector)
+    if not selected:
+        return observation
+    nodes = []
+    for node in observation['nodes']:
+        if node.get('checked') is True and (checkboxes.get(node['ref']), node['text']) in selected:
+            node = {**node, 'selection_already_set': True}
+        nodes.append(node)
+    return {**observation, 'nodes': nodes}
+
+
 class WebOperator:
     def __init__(self, page, runtime, *, emit=None, stage=None):
         self.page = page
@@ -687,7 +759,8 @@ class WebOperator:
                       'changed':before != after}
             return result, {k:node.get(k) for k in ('text','tag','role','context','input_type','value')}
         else:raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
-        return {'status':'completed'}, {k:node.get(k) for k in ('text','tag','role','context')}
+        return {'status':'completed'}, {k:node[k] for k in ('text','tag','role','context','checked','expanded','has_popup')
+                                       if k in node}
 
     def _wait_ready(self, gate, deadline, *, include_tables=False):
         """Wait only for public page readiness, never for a chosen target row."""
@@ -747,6 +820,8 @@ class WebOperator:
                         model_view['settled_list'] = observation['settled_list'] = _settled_actionable_list(model_view)
                     if task['kind'] == 'READ':
                         model_view = _mark_completed_date_fields(model_view, task['date_range'])
+                        checkboxes = _scoped_checkboxes(model_view, task['target_ids'])
+                        model_view = _preserve_read_selection(model_view, checkboxes, self.history)
                     action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
                     _remaining(deadline)
                     intent = action.get('arguments',{}).get('action',action.get('tool'))
@@ -774,7 +849,7 @@ class WebOperator:
                         self.history.append({'action': action, 'result': self.last_action, 'phase': 'READ'})
                         continue
                     try:
-                        result, control = self._action(action,observation,deadline,
+                        result, control = self._action(action,model_view,deadline,
                             activate=gate.activate)
                     except WebOperatorError as exc:
                         if exc.reason_code not in ('AI_OPERATOR_STALE_REFERENCE','AI_OPERATOR_ACTION_FAILED'):raise
@@ -787,6 +862,12 @@ class WebOperator:
                             'phase':'browser_action','side_effect':'not_started' if stale else 'not_inferred'}}
                         control=None
                     self.last_action = result
+                    if (task['kind'] == 'READ' and control and intent == 'click'
+                            and action['arguments']['ref'] in checkboxes):
+                        control['row_tracking_id'] = checkboxes[action['arguments']['ref']]
+                        control['document_epoch'] = model_view['document_epoch']
+                        if control.get('checked') is False:
+                            control['disabled_page_commands'] = sorted(_page_commands(model_view, disabled=True))
                     self.history.append({'action':action,'result':result,'phase':task['kind'],
                                          'observed_control':control,'poll_status':result.get('status')})
                 raise WebOperatorError('AI_OPERATOR_ACTION_LIMIT',may_have_submitted=gate.sent)

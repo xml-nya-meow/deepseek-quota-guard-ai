@@ -142,6 +142,114 @@ class OperatorBrowserTests(unittest.TestCase):
         self.assertNotIn(self.platform.target_id,json.dumps(self.events))
         self.assertTrue(any(a['arguments'].get('action')=='type' for a in self.runtime.actions))
 
+    def test_completed_key_checkbox_is_visible_and_cannot_be_undone_by_stale_model_choice(self):
+        from quota_guard.operator_contract import validate_action
+        self.platform.variant = 'heldout_review'
+        views = []
+        class RepeatCheckbox:
+            def decide(model, task, view, history, *, deadline):
+                views.append(view)
+                nodes = [n for n in view['nodes'] if n['role']=='checkbox']
+                self.assertEqual(len(nodes), 1)
+                return {'tool':'act_on_node', 'arguments':{'ref':nodes[0]['ref'], 'action':'click'}}
+        with self.assertRaises(WebOperatorError) as error:
+            WebOperator(self.page, RepeatCheckbox()).read_cost(self.platform.today, self.platform.today,
+                [self.platform.target_id], deadline=time.monotonic()+7)
+        self.assertEqual(error.exception.reason_code, 'AI_OPERATOR_UNSUPPORTED')
+        self.assertEqual(len(views), 2)
+        for i, view in enumerate(views):
+            box = next(n for n in view['nodes'] if n['role']=='checkbox')
+            apply = next(n for n in view['nodes'] if n['text']=='Apply selected filters')
+            self.assertIs(box['checked'], bool(i))
+            self.assertFalse(box['disabled'])
+            self.assertEqual(bool(box.get('selection_already_set')), bool(i))
+            click = lambda n: validate_action('act_on_node', {'action':'click', 'ref':n['ref']}, view)[0]
+            self.assertEqual(click(box), not i)
+            self.assertEqual(click(apply), bool(i))
+        self.assertFalse(self.writes())
+        self.assertFalse(any(e['kind']=='cost_read' for e in self.platform.events))
+
+    def test_switching_scope_uses_the_new_checkbox_and_rejects_preselected_bystander(self):
+        from quota_guard.operator_fixture import HTML
+        self.platform.variant = 'heldout_review'
+        class ApplySelection:
+            def decide(model, task, view, history, *, deadline):
+                box, = (n for n in view['nodes'] if n['role']=='checkbox')
+                self.assertIn(task['target_ids'][0], box['context'])
+                chosen = next(n for n in view['nodes'] if n['text']=='Apply selected filters') if box['checked'] else box
+                return {'tool':'act_on_node','arguments':{'ref':chosen['ref'],'action':'click'}}
+        model = WebOperator(self.page, ApplySelection())
+        for key in (self.platform.target_id, self.platform.control_id):
+            model.read_cost(self.platform.today,self.platform.today,[key],deadline=time.monotonic()+7)
+        reads = lambda: [e['ids'] for e in self.platform.events if e['kind']=='cost_read']
+        expected = [[self.platform.target_id], [self.platform.control_id]]
+        self.assertEqual(reads(), expected)
+        selector = json.dumps('Select ' + next(k['name'] for k in self.platform.keys if k['tracking_id']==self.platform.control_id))
+        injected = ("if(isUsage){[...document.querySelectorAll('input[type=checkbox]')]"
+                    ".find(e=>e.getAttribute('aria-label')==="+selector+").click()}main.setAttribute('aria-busy','false')")
+        with patch('quota_guard.operator_fixture.HTML', HTML.replace("main.setAttribute('aria-busy','false')", injected)):
+            with self.assertRaises(WebOperatorError) as error:
+                model.read_cost(self.platform.today,self.platform.today,[self.platform.target_id],deadline=time.monotonic()+7)
+        self.assertEqual(error.exception.reason_code,'AI_OPERATOR_SCOPE_REJECTED')
+        self.assertEqual(reads(), expected)
+        self.assertFalse(self.writes())
+
+    def test_checkbox_witness_requires_full_row_id_checked_state_and_new_page_command(self):
+        from quota_guard.web_operator import _focus_inventory, _preserve_read_selection, _scoped_checkboxes
+        target, other = self.platform.target_id, self.platform.control_id
+        self.page.set_content(f'<main><button>Calculate</button><input type=checkbox aria-label="Global" checked>'
+            f'<table><thead><tr><th>Tracking ID</th><th>Choice</th><th>Name</th></tr></thead><tbody>'
+            f'<tr><td>{other}</td><td><input type=checkbox checked aria-label="Row"></td><td>Row</td></tr>'
+            f'<tr><td>{target}</td><td><input type=checkbox checked aria-label="Row"></td><td>Row</td></tr></tbody></table></main>')
+        task={'kind':'READ', 'target_ids':[target]}
+        control={'role':'checkbox','checked':False,'row_tracking_id':target,'text':'Row','document_epoch':self.operator.epoch,
+                 'disabled_page_commands':['Calculate']}
+        def view(*previous):
+            obs=_focus_inventory(self.operator._observe(),task)
+            history=[{'action':{'arguments':{'action':'click'}},'result':{'status':'completed'},'observed_control':p}
+                     for p in previous]
+            return _preserve_read_selection(obs, _scoped_checkboxes(obs, task['target_ids']), history)
+        def marked(*previous):
+            return [n['text'] for n in view(*previous)['nodes'] if n.get('selection_already_set')]
+        self.assertEqual(marked(control), ['Row'])
+        self.page.evaluate("() => {let b=document.querySelector('tbody');b.prepend(b.lastElementChild)}")
+        self.assertEqual(marked(control), ['Row'])
+        for changed in ({'row_tracking_id':other},{'row_tracking_id':target[:-1]},{'text':'Global'},
+                        {'checked':'mixed'},{'disabled_page_commands':[]},{'document_epoch':self.operator.epoch+1}):
+            self.assertEqual(marked({**control, **changed}), [])
+        always_enabled = {**control, 'disabled_page_commands':[]}
+        previously_checked = {**always_enabled, 'checked':True}
+        self.assertEqual(marked(previously_checked, always_enabled), ['Row'])
+        self.assertEqual(marked(previously_checked, {}, always_enabled), [])
+        box=self.page.locator('tbody tr').first.locator('input')
+        box.evaluate("(e)=>e.setAttribute('aria-label','Show archived')")
+        self.assertEqual(marked({**control, 'text':'Show archived'}), [])
+        box.evaluate("(e)=>e.setAttribute('aria-label','Row')")
+        self.page.locator('tbody tr').first.locator('input').evaluate('(e)=>{e.indeterminate=true}')
+        self.assertEqual(marked(control), [])
+        self.page.locator('tbody tr').first.locator('input').evaluate('(e)=>{e.indeterminate=false;e.checked=false}')
+        self.assertEqual(marked(control), [])
+        box.evaluate('(e)=>{e.checked=true;const r=e.closest("tr");r.after(r.cloneNode(true))}')
+        self.assertEqual(marked(control), [])
+        self.page.locator('tbody tr').nth(1).evaluate('(e)=>e.remove()')
+        self.page.locator('thead th').first.evaluate("(e)=>{e.textContent='Log record'}")
+        self.assertEqual(marked(control), [])
+
+    def test_menu_reports_public_expansion_and_stale_toggle_before_execution(self):
+        self.page.set_content('<main><button aria-haspopup="menu" aria-expanded="true">Options</button>'
+                              '<button role="menuitem">Review</button></main>')
+        view=self.operator._observe()
+        toggle, item=view['nodes']
+        self.assertIs(toggle['expanded'], True)
+        self.assertEqual(toggle['has_popup'], 'menu')
+        self.assertEqual(item['role'], 'menuitem')
+        self.assertNotIn('expanded', item)
+        self.page.locator('button').first.evaluate("(e)=>e.setAttribute('aria-expanded','false')")
+        with self.assertRaises(WebOperatorError) as error:
+            self.operator._action({'tool':'act_on_node','arguments':{'ref':toggle['ref'],'action':'click'}},
+                                  view,time.monotonic()+3)
+        self.assertEqual(error.exception.reason_code, 'AI_OPERATOR_STALE_REFERENCE')
+
     def test_model_delete_handles_menu_and_two_confirmations(self):
         for variant in ('menu','confirm2'):
             with self.subTest(variant=variant):

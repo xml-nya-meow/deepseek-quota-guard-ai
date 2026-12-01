@@ -247,6 +247,10 @@ def build_messages(task, observation, previous, *, read_observation='flat'):
         location = urllib.parse.urlsplit(public.get('url') or '')
         public['url'] = urllib.parse.urlunsplit((location.scheme, location.netloc, location.path, '', ''))
         selected_task = {key: task[key] for key in ('kind', 'target_id', 'target_ids', 'instruction', 'date_range') if key in task}
+        if task['kind'] == 'READ' and any(n.get('selection_already_set') for n in observation.get('nodes', [])):
+            selected_task['selection'] = 'Keep the requested rows checked. Use the available page actions to load the cost.'
+        if any(n.get('expanded') and n.get('has_popup') in ('menu', 'true') for n in observation.get('nodes', [])):
+            selected_task['menu'] = 'The expanded menu already shows its available actions.'
         if observation.get('can_reopen_fee_page') is True and task['kind'] == 'READ':
             selected_task['recovery'] = ('You may reopen the current usage page once to recover a stale view. '
                                          'If identity, login or the billing category is unclear, report the blocker.')
@@ -260,7 +264,8 @@ def build_messages(task, observation, previous, *, read_observation='flat'):
             public_input = not (isinstance(control, dict)
                                 and (control.get('input_type') == 'password' or control.get('type') == 'password'))
             if isinstance(control, dict):
-                fields = ('text', 'tag', 'role', 'context', 'type', 'input_type', 'message')
+                fields = ('text', 'tag', 'role', 'context', 'type', 'input_type', 'message',
+                          'checked', 'expanded', 'has_popup')
                 if public_input and isinstance(control.get('value'), str) and len(control['value']) <= 4000:
                     fields += ('value',)
                 control = {k: control[k] for k in fields if k in control}
