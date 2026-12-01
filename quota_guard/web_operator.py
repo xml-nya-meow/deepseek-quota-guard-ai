@@ -384,8 +384,9 @@ _OBSERVE_JS = r"""(includeTables = false) => {
   const main=document.querySelector('main,[role=main]')||document.body;
   const snapshot={nodes,page_text:text(modal||main),readiness:{document_state:document.readyState,main_present:!!main,
    busy:!!document.querySelector('[aria-busy=true],[role=progressbar]'),content_ready:!!main&&main.children.length>0}};
-  // Large lists need row/column structure even in the default compact model mode.
-  if (!includeTables && !Array.from((modal || main).querySelectorAll('tbody')).some(body => body.rows.length > 3))
+  // Even two adjacent rows can offer indistinguishable actions. Retain the
+  // Tracking ID column and original element references irrespective of length.
+  if (!includeTables && !(modal || main).querySelector('tbody tr'))
     return snapshot;
 
   // Only present visible text outside nested tables. Cells are described once in
@@ -461,10 +462,10 @@ def _row_evidence(layout, index):
     return None
 
 
-def _focus_large_inventory(observation, task):
+def _focus_inventory(observation, task):
     """Search public Tracking ID cells; leave global navigation and all matching rows available."""
     layout = observation.get('table_layout')
-    if not layout or not any(len(table['rows']) > 3 for table in layout['tables']):
+    if not layout:
         return observation
     target_ids = set(task.get('target_ids') or [task['target_id']])
     hidden = set()
@@ -472,7 +473,7 @@ def _focus_large_inventory(observation, task):
     for table in layout['tables']:
         headings = table['headers'][-1] if table['headers'] else []
         columns = [i for i, name in enumerate(headings) if name.strip().casefold() == 'tracking id']
-        if len(columns) != 1 or len(table['rows']) <= 3:
+        if len(columns) != 1:
             tables.append(table)
             continue
         index = columns[0]
@@ -690,7 +691,7 @@ class WebOperator:
                     self.stage('本地 4B 正在操作读取' if task['kind']=='READ' else '本地 4B 正在操作删除确认')
                     if offer_recovery and not reopened and self.page.url == BASE + '/usage' and not observation['dialog']:
                         observation['can_reopen_fee_page'] = True
-                    model_view = _focus_large_inventory(observation, task)
+                    model_view = _focus_inventory(observation, task)
                     if task['kind'] == 'READ':
                         model_view = _mark_completed_date_fields(model_view, task['date_range'])
                     action = self.runtime.decide(task,model_view,self.history,deadline=deadline)

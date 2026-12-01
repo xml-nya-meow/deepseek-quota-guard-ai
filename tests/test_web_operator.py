@@ -133,7 +133,11 @@ class OperatorBrowserTests(unittest.TestCase):
         observation=json.dumps(self.runtime.observations)
         self.assertNotIn('sk-synthetic',observation)
         self.assertNotIn('offline-fixture',observation)
-        self.assertIn(self.platform.control_id,observation)  # no target filtering
+        scoped_rows = [n for snapshot in self.runtime.observations for n in snapshot['nodes']
+                       if n['text'] == 'Read cost']
+        self.assertTrue(scoped_rows)
+        self.assertTrue(all(self.platform.target_id in n['context'] for n in scoped_rows))
+        self.assertTrue(all(self.platform.control_id not in n['context'] for n in scoped_rows))
         self.assertIn(self.platform.target_id,observation)
         self.assertNotIn(self.platform.target_id,json.dumps(self.events))
         self.assertTrue(any(a['arguments'].get('action')=='type' for a in self.runtime.actions))
@@ -277,7 +281,7 @@ class OperatorBrowserTests(unittest.TestCase):
         self.assertFalse([e for e in self.platform.events if e['kind']=='cost_read'])
 
     def test_large_table_prompt_and_actions_match_target_even_on_last_row(self):
-        from quota_guard.web_operator import _focus_large_inventory
+        from quota_guard.web_operator import _focus_inventory
         ids = [f'80000000-0000-0000-0000-{i:012x}' for i in range(100)]
         self.page.set_content('<main><h1>API keys</h1><table><thead><tr><th>Name</th>'
                               '<th>Tracking ID</th><th>Action</th></tr></thead><tbody>' +
@@ -285,7 +289,7 @@ class OperatorBrowserTests(unittest.TestCase):
                                       for i in ids) + '</tbody></table><button>Next page</button></main>')
         obs = self.operator._observe()
         task = {'kind': 'DELETE', 'target_id': ids[-1]}
-        view = _focus_large_inventory(obs, task)
+        view = _focus_inventory(obs, task)
         prompt = build_messages(task, view, [])[1]['content']
         self.assertLess(len(prompt), 8000)
         self.assertNotIn(ids[0], prompt)
@@ -293,7 +297,7 @@ class OperatorBrowserTests(unittest.TestCase):
         self.assertEqual([node['text'] for node in view['nodes']], ['Delete', 'Next page'])
         self.assertEqual(view['nodes'][0]['ref'], obs['nodes'][99]['ref'])
         task['target_id'] = 'aaaaaaaa-1111-2222-3333-123456789abc'
-        self.assertEqual([node['text'] for node in _focus_large_inventory(obs, task)['nodes']], ['Next page'])
+        self.assertEqual([node['text'] for node in _focus_inventory(obs, task)['nodes']], ['Next page'])
 
     def test_model_can_reopen_failed_read_view_once_then_finish_with_verified_cost(self):
         class RepairReader(ScriptedPublicOperator):
