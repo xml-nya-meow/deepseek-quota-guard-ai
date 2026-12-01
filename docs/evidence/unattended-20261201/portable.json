@@ -1,0 +1,96 @@
+{
+  "version": "0.2.0a3.dev3",
+  "build_commit": "4728dc17518b1d8c98a2ab2c11e99154dae531ba",
+  "executable_sha256": "1304cdf165eeb672613f3c9f93226e21bd95f3b826242034d6e8f06a96137408",
+  "archive": {
+    "passed": true,
+    "zip_sha256": "bef7c47a07d21e8dd098b3aa1d8ffeed87aeff054680282c31f1be9bd030cdbd",
+    "zip_bytes": 3232481310,
+    "all_files_sha256": "5a2a543850ad057d48994cae150b21318a0d0e8fbdaa9aafbf7bae98c30b40b9",
+    "file_count": 1556,
+    "source_bytes": 3696826609,
+    "browser_files_compared": 314
+  },
+  "packaged_checks": {
+    "smoke": {
+      "seconds": 1.907,
+      "evidence": {
+        "passed": true,
+        "callback_errors": 0
+      }
+    },
+    "browser-smoke": {
+      "seconds": 1.39,
+      "evidence": {
+        "browser_started": true,
+        "version": "156.0.8078.4"
+      }
+    },
+    "ai-smoke": {
+      "seconds": 1.266,
+      "evidence": {
+        "model_ran": true,
+        "topics": [
+          "harness_managed",
+          "read_only_check",
+          "target_identity"
+        ]
+      }
+    },
+    "offline-acceptance": {
+      "seconds": 3.203,
+      "evidence": {
+        "schema": 1,
+        "version": "0.2.0a3.dev3",
+        "passed": true,
+        "transport": "synthetic",
+        "cases": [
+          "gui_template_import_sparse_rows",
+          "cooperative_close_cancels_timers",
+          "reopen_keeps_import_and_preferences",
+          "reopen_resumes_original_membership_plan_without_send",
+          "positive_quota_automatic_synthetic_send_once",
+          "under_quota_force_synthetic_send_once"
+        ],
+        "real_requests": 0,
+        "send_boundary_checks": 2
+      }
+    },
+    "portable-operator-acceptance": {
+      "seconds": 426.797,
+      "evidence": {
+        "passed": true,
+        "cases": {
+          "read-only-fee-review": {
+            "fee_queries": 1,
+            "revocation_requests": 0
+          },
+          "positive-quota-crossing": {
+            "fee_queries": 2,
+            "revocation_requests": 1
+          },
+          "response-drop-restart": {
+            "fee_queries": 2,
+            "revocation_requests": 1
+          }
+        },
+        "exe_sha256": "1304cdf165eeb672613f3c9f93226e21bd95f3b826242034d6e8f06a96137408"
+      }
+    }
+  },
+  "source_only_fault_smoke": {
+    "real_requests": 0,
+    "elapsed_seconds": 229.344,
+    "recovery_seconds": {
+      "disconnected": 20.86,
+      "429": 34.171,
+      "503": 34.672,
+      "dom_reorder": 16.188,
+      "model_exit": 28.704
+    },
+    "backend_deletions": 1,
+    "fresh_absence_receipts": 2,
+    "audit_records_reconciled": 12
+  },
+  "real_platform": "not_performed"
+}
