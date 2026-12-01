@@ -73,7 +73,8 @@ def compile_action_schema(observation):
         for action, candidates in [('type', text_refs), ('select', select_refs)]:
             if candidates:
                 branches.append(_branch('act_on_node', _args(action, refs=candidates, value=True)))
-    branches.append(_branch('poll_action', object_schema()))
+    if observation.get('settled_list') is not True:
+        branches.append(_branch('poll_action', object_schema()))
     if observation.get('can_reopen_fee_page') is True and not dialog and not pending:
         branches.append(_branch('reopen_fee_page', object_schema()))
     branches.append(_branch('report_blocker', deepcopy(TOOL_SCHEMAS['report_blocker'])))

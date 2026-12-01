@@ -163,6 +163,115 @@ class OperatorBrowserTests(unittest.TestCase):
         self.assertTrue(any(a['tool']=='handle_dialog' for a in self.runtime.actions))
         self.assertTrue(any(o.get('dialog') for o in self.runtime.observations))
 
+    def test_conflicting_confirmation_blocks_even_exact_post_before_permit(self):
+        from quota_guard.operator_fixture import HTML
+        for variant in ('direct', 'native_confirm'):
+            with self.subTest(variant=variant):
+                self.platform.variant = variant
+                # Change only the displayed identity. submitDelete still builds
+                # an otherwise valid body for the original prepared target.
+                html = HTML.replace("key.name+' '+key.tracking_id", json.dumps('Maple ' + self.platform.control_id))
+                permit = DeletePermit(target_tracking_id=self.platform.target_id)
+                with patch('quota_guard.operator_fixture.HTML', html), self.assertRaises(WebOperatorError) as caught:
+                    self.operator.delete(self.target(), permit, [k['tracking_id'] for k in self.platform.keys],
+                                         deadline=time.monotonic()+8)
+                self.assertEqual(caught.exception.reason_code, 'AI_OPERATOR_WRITE_REJECTED')
+                self.assertFalse(caught.exception.may_have_submitted)
+                self.assertFalse(permit.ready.is_set())
+                self.assertEqual(self.writes(), [])
+
+    def test_confirmation_without_identity_keeps_exact_request_and_consumes_once(self):
+        from quota_guard.operator_fixture import HTML
+        html = HTML.replace("key.name+' '+key.tracking_id", json.dumps('Do you want to continue?'))
+        permit = self.permit()
+        with patch('quota_guard.operator_fixture.HTML', html), patch.object(
+                permit, 'consume_for_click', wraps=permit.consume_for_click) as consume:
+            self.operator.delete(self.target(), permit, [k['tracking_id'] for k in self.platform.keys],
+                                 deadline=time.monotonic()+8)
+            consume.assert_called_once_with()
+        self.assertEqual([e['target_id'] for e in self.platform.events if e['kind']=='delete_applied'],
+                         [self.platform.target_id])
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_confirmation_evidence_distinguishes_key_case_and_unrelated_identifiers(self):
+        target = self.target()
+        unknown = '869695b7-36e3-43e5-b329-2da58d11e95b'
+        for visible, reject in (
+                ('Tracking ID: ' + target.tracking_id.upper(), False),
+                ('Trace reference: ' + unknown, False),
+                ('Tracking ID: ' + unknown[:-1], False),
+                ('Tracking ID: ' + unknown, True),
+                (target.name+' '+unknown, True),
+                ('Maple '+self.platform.control_id.upper(), True)):
+            with self.subTest(visible=visible):
+                gate = OperatorRequestGate(self.page, prepared=target, inventory=[self.platform.control_id])
+                gate.activate(visible)
+                self.assertEqual(gate.confirmation_conflict, reject)
+
+    def test_cancel_mismatched_dialog_still_closes_and_returns_to_actionable_list(self):
+        from quota_guard.operator_fixture import HTML
+        from quota_guard.operator_contract import validate_action
+        ready_lists = []
+        class CancelThenStop(ScriptedPublicOperator):
+            def decide(model, task, observation, history, *, deadline):
+                cancel = next((node for node in observation['nodes'] if node['text']=='Cancel'), None)
+                if cancel:
+                    self.assertIn(self.platform.control_id, observation['confirmation_text'])
+                    return {'tool':'act_on_node', 'arguments':{'ref':cancel['ref'], 'action':'click'}}
+                if history and history[-1]['observed_control']['text']=='Cancel':
+                    self.assertTrue(any(n['text']=='Delete' for n in observation['nodes']))
+                    ready_lists.append(observation)
+                    return {'tool':'report_blocker', 'arguments':{'reason':'stopped'}}
+                return super().decide(task, observation, history, deadline=deadline)
+        permit = DeletePermit(target_tracking_id=self.platform.target_id)
+        html = HTML.replace("key.name+' '+key.tracking_id", json.dumps('Maple ' + self.platform.control_id))
+        with patch('quota_guard.operator_fixture.HTML', html), self.assertRaises(WebOperatorError) as caught:
+            WebOperator(self.page, CancelThenStop()).delete(
+                self.target(), permit, [k['tracking_id'] for k in self.platform.keys], deadline=time.monotonic()+8)
+        self.assertEqual(caught.exception.reason_code, 'AI_OPERATOR_BLOCKED')
+        self.assertEqual(len(ready_lists), 1)
+        self.assertFalse(validate_action('poll_action', {}, ready_lists[0])[0])
+        self.assertFalse(permit.ready.is_set())
+        self.assertFalse(self.writes())
+
+    def test_poll_available_for_pending_loading_empty_or_inflight_list(self):
+        from quota_guard.operator_contract import validate_action
+        from quota_guard.web_operator import _settled_actionable_list
+        self.page.goto(BASE+'/api_keys')
+        self.page.wait_for_selector('tbody tr')
+        self.operator.last_action = {'status':'completed'}
+        view = self.operator._observe()
+        def can_poll(observation, inflight=()):
+            marked = {**observation, 'settled_list':not inflight and _settled_actionable_list(observation)}
+            return validate_action('poll_action', {}, marked)[0]
+
+        self.assertFalse(can_poll(view))
+        self.assertTrue(can_poll({**view, 'action_state':{'status':'pending'}}))
+        self.assertTrue(can_poll({**view, 'readiness':{**view['readiness'], 'busy':True}}))
+        self.assertTrue(can_poll({**view, 'readiness':{**view['readiness'], 'document_state':'loading'}}))
+        self.assertTrue(can_poll({**view, 'table_layout':{'tables':[]}}))
+        self.assertTrue(can_poll({**view, 'nodes':[{**node, 'disabled':True} for node in view['nodes']]}))
+        # An actual browser fetch spans two observations. Its settlement
+        # restores the normal ready-list contract on the next observation.
+        with OperatorRequestGate(self.page, prepared=self.target()) as gate:
+            pending = []
+            self.page.route('**/api/v0/users/get_user_summary', lambda route: pending.append(route))
+            for failure in (False, True):
+                self.page.evaluate("() => {void fetch('/api/v0/users/get_user_summary').catch(()=>{})}")
+                until = time.monotonic()+3
+                while not pending and time.monotonic()<until:
+                    self.page.wait_for_timeout(10)
+                self.assertTrue(pending)
+                self.assertTrue(can_poll(view, gate.inflight))
+                request = pending.pop()
+                if failure:
+                    request.abort('failed')
+                else:
+                    request.fulfill(status=200, body='{}')
+                while gate.inflight and time.monotonic()<until:
+                    self.page.wait_for_timeout(10)
+                self.assertFalse(can_poll(view, gate.inflight))
+
     def test_no_model_actions_cannot_read_or_delete(self):
         class NoModel:
             def decide(self,*_a,**_k):return {'tool':'report_blocker','arguments':{'reason':'unavailable'}}

@@ -31,6 +31,7 @@ _READ_API_PATHS = frozenset({
 # denied while the operator owns the page (including create/edit/logout).
 _SESSION_CHECK_PATH = '/auth-api/v0/users/auth_token/check_device'
 _STATIC_TYPES = frozenset({'script', 'stylesheet', 'image', 'font', 'media', 'manifest'})
+_FULL_ID = re.compile(r'(?<![a-zA-Z0-9_-])[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![a-zA-Z0-9_-])')
 _REASONS = {
     'AI_OPERATOR_BLOCKED': '本地 AI 未能完成当前页面操作，管理已暂停；请查看诊断记录。',
     'AI_OPERATOR_TIMEOUT': '本地 AI 页面操作超过本轮时限，已停止继续操作。',
@@ -175,6 +176,8 @@ class OperatorRequestGate:
         self.response_retryable = False
         self.write_completed = False
         self.model_action_started = False
+        self.confirmation_conflict = False
+        self.inflight = set()
         self._write_request = None
         self._read_requests = set()
         self._callback = self.route
@@ -182,6 +185,31 @@ class OperatorRequestGate:
         self._popup_callback = self.close_popup
         self._failed_callback = self.request_failed
         self._download_callback = lambda download: download.cancel()
+
+    def activate(self, confirmation_text):
+        self.model_action_started = True
+        if not isinstance(self.prepared, DeleteTarget) or not confirmation_text:
+            return
+        # The visible confirmation may close before the browser sends its POST.
+        # Latch conflicting identity for this stage, without interpreting a button
+        # label or preventing cancellation. An incidental request UUID is not a key.
+        inventory_ids = {item.casefold() for item in self.inventory}
+        target_id = self.prepared.tracking_id.casefold()
+        for match in _FULL_ID.finditer(confirmation_text):
+            value = match.group().casefold()
+            preceding = confirmation_text[:match.start()].rstrip(' \t\n|:：#=')
+            named_target = bool(self.prepared.name) and preceding.endswith(self.prepared.name)
+            associated = (value in inventory_ids or named_target
+                          or re.search(r'(?:tracking[\s_-]*id|跟踪\s*ID|追蹤\s*ID)$', preceding, re.I))
+            if associated and value != target_id:
+                self.confirmation_conflict = True
+
+    def request_started(self, request):
+        if request.resource_type in ('fetch', 'xhr') and _same_origin(request.url):
+            self.inflight.add(request)
+
+    def request_finished(self, request):
+        self.inflight.discard(request)
 
     def _reject(self, route, reason, *, fatal=True, empty=False):
         self.last_rejection = reason
@@ -238,7 +266,7 @@ class OperatorRequestGate:
                 return _forward_once(route,timeout_ms=int(_remaining(self.deadline,20)*1000))
             if method != 'POST' or request.url != EDIT_URL or self.prepared is None or self.permit is None:
                 return self._reject(route, 'AI_OPERATOR_WRITE_REJECTED')
-            if not self.model_action_started:
+            if not self.model_action_started or self.confirmation_conflict:
                 return self._reject(route, 'AI_OPERATOR_WRITE_REJECTED')
             if self.attempted or self.sent or self.page.url != BASE + '/api_keys':
                 return self._reject(route, 'AI_OPERATOR_WRITE_REJECTED')
@@ -317,6 +345,7 @@ class OperatorRequestGate:
             self.response_error = 'RESPONSE_NOT_JSON'
 
     def request_failed(self, request):
+        self.request_finished(request)
         if request is self._write_request:
             self.violation = 'AI_OPERATOR_RESULT_UNKNOWN'
 
@@ -330,6 +359,8 @@ class OperatorRequestGate:
         _install_write_boundary(self.page.context)
         self.page.context.route('**/*', self._callback)
         self.page.on('response', self._response_callback)
+        self.page.on('request', self.request_started)
+        self.page.on('requestfinished', self.request_finished)
         self.page.on('requestfailed', self._failed_callback)
         self.page.on('download', self._download_callback)
         self.page.context.on('page', self._popup_callback)
@@ -338,6 +369,8 @@ class OperatorRequestGate:
     def __exit__(self, *_):
         self.page.context.unroute('**/*', self._callback)
         self.page.remove_listener('response', self._response_callback)
+        self.page.remove_listener('request', self.request_started)
+        self.page.remove_listener('requestfinished', self.request_finished)
         self.page.remove_listener('requestfailed', self._failed_callback)
         self.page.remove_listener('download', self._download_callback)
         self.page.context.remove_listener('page', self._popup_callback)
@@ -361,7 +394,7 @@ _OBSERVE_JS = r"""(includeTables = false) => {
    const walker=document.createTreeWalker(c,NodeFilter.SHOW_TEXT);const parts=[];let current;
    while(current=walker.nextNode()){const value=current.textContent.trim();if(value)parts.push(value)}
    return scrub(parts.join(' | ')).replace(/\s+/g,' ').trim();};
- const modal=Array.from(document.querySelectorAll('dialog[open],[role=dialog][aria-modal=true]')).find(visible);
+ const modal=Array.from(document.querySelectorAll('dialog[open],[role=dialog][aria-modal=true],[role=alertdialog][aria-modal=true]')).find(visible);
  const controls=Array.from(document.querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,[role=button],[role=checkbox],[role=option],[role=menuitem],[tabindex="0"]'));
  const nodes=[];window.__quotaOperatorNodes=[];
   for(const el of controls){if(!visible(el)||secretCell(el)||el.closest('[data-sensitive],[hidden],[aria-hidden="true"]')||(modal&&!modal.contains(el)))continue;
@@ -384,6 +417,15 @@ _OBSERVE_JS = r"""(includeTables = false) => {
   const main=document.querySelector('main,[role=main]')||document.body;
   const snapshot={nodes,page_text:text(modal||main),readiness:{document_state:document.readyState,main_present:!!main,
    busy:!!document.querySelector('[aria-busy=true],[role=progressbar]'),content_ready:!!main&&main.children.length>0}};
+  if (modal) {
+    const parts = [], walker = document.createTreeWalker(modal, NodeFilter.SHOW_TEXT);
+    for (let part; (part = walker.nextNode());) {
+      const el = part.parentElement;
+      if (visible(el) && !secretCell(el) && !el.closest('script,style,[hidden],[data-sensitive],[aria-hidden=true]'))
+        parts.push(part.textContent);
+    }
+    snapshot.confirmation_text = scrub(parts.join(' '));
+  }
   // Even two adjacent rows can offer indistinguishable actions. Retain the
   // Tracking ID column and original element references irrespective of length.
   if (!includeTables && !(modal || main).querySelector('tbody tr'))
@@ -499,6 +541,15 @@ def _focus_inventory(observation, task):
                              'outside_contexts': [layout['outside_contexts'][i] for i in visible]}}
 
 
+def _settled_actionable_list(observation):
+    if (observation.get('dialog') or 'confirmation_text' in observation
+            or observation['action_state'].get('status') != 'completed' or not public_ready(observation)):
+        return False
+    nodes = observation['nodes']
+    return any(not nodes[index].get('disabled') for table in observation.get('table_layout', {}).get('tables', [])
+               for row in table['rows'] for index in row['control_indices'])
+
+
 def _mark_completed_date_fields(observation, requested):
     """Keep a correctly set date visible while avoiding another no-op fill."""
     fields = {'start date': 'start_date', '开始日期': 'start_date', '起始日期': 'start_date',
@@ -578,7 +629,7 @@ class WebOperator:
             raise WebOperatorError('AI_OPERATOR_ACTION_FAILED') from None
 
     def _perform_action(self, action, observation, deadline, *, activate=None):
-        activate = activate or (lambda: None)
+        activate = activate or (lambda _confirmation: None)
         tool, args = action.get('tool'), action.get('arguments')
         if tool not in MODEL_TOOLS or not validate_action(tool,args,observation)[0]:
             raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
@@ -592,7 +643,7 @@ class WebOperator:
                 raise WebOperatorError('AI_OPERATOR_STALE_REFERENCE')
             dialog = self.dialog
             if args['action'] == 'accept':
-                activate()
+                activate(observation['dialog']['message'])
                 dialog.accept(args.get('text'))
             else:dialog.dismiss()
             self.dialog = self.dialog_ref = None
@@ -621,13 +672,13 @@ class WebOperator:
         if args['action'] == 'click':
             # Queue one click, so native confirm() can be observed and accepted
             # only by a subsequent model action instead of blocking click().
-            activate()
+            activate(fresh.get('confirmation_text'))
             element.evaluate('(el)=>{setTimeout(()=>{if(el.isConnected)el.click()},0)}')
         elif args['action'] == 'scroll':element.scroll_into_view_if_needed(timeout=timeout)
         elif args['action'] in ('type','select'):
             before = element.input_value(timeout=timeout)
             if before != args['value']:
-                activate()
+                activate(fresh.get('confirmation_text'))
                 if args['action'] == 'type':element.fill(args['value'],timeout=timeout)
                 else:element.select_option(args['value'],timeout=timeout)
             after = element.input_value(timeout=timeout)
@@ -692,6 +743,8 @@ class WebOperator:
                     if offer_recovery and not reopened and self.page.url == BASE + '/usage' and not observation['dialog']:
                         observation['can_reopen_fee_page'] = True
                     model_view = _focus_inventory(observation, task)
+                    if task['kind'] == 'DELETE' and not gate.inflight:
+                        model_view['settled_list'] = observation['settled_list'] = _settled_actionable_list(model_view)
                     if task['kind'] == 'READ':
                         model_view = _mark_completed_date_fields(model_view, task['date_range'])
                     action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
@@ -722,7 +775,7 @@ class WebOperator:
                         continue
                     try:
                         result, control = self._action(action,observation,deadline,
-                            activate=lambda: setattr(gate,'model_action_started',True))
+                            activate=gate.activate)
                     except WebOperatorError as exc:
                         if exc.reason_code not in ('AI_OPERATOR_STALE_REFERENCE','AI_OPERATOR_ACTION_FAILED'):raise
                         if gate.sent:
