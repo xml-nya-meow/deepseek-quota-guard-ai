@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from io import BytesIO
 from itertools import zip_longest
 from pathlib import Path
 from zipfile import ZipFile
 
+from defusedxml.minidom import parseString
 from openpyxl import load_workbook
+from openpyxl.utils.cell import column_index_from_string, coordinate_from_string, get_column_letter, range_boundaries
+from openpyxl.xml.constants import SHEET_MAIN_NS
 
 from .core import GuardError, HEADERS, Person, clean_name, money
 
@@ -65,9 +69,9 @@ def _cell_value(row, index):
     return row[index].value if index < len(row) else None
 
 
-def _read_rows(sheet, cached_sheet, columns, *, allow_unassigned=False) -> list[Person]:
+def _read_rows(sheet, cached_sheet, columns, *, allow_unassigned=False) -> dict[int, Person]:
     cached_sheet.reset_dimensions()
-    people, name_rows = [], {}
+    people, name_rows = {}, {}
     scanned_cells = 0
     with closing(sheet.iter_rows()) as rows, closing(cached_sheet.iter_rows()) as cached_rows:
         for number, (row, cached_row) in enumerate(zip_longest(rows, cached_rows, fillvalue=()), 1):
@@ -100,23 +104,121 @@ def _read_rows(sheet, cached_sheet, columns, *, allow_unassigned=False) -> list[
                     raise GuardError(f"API 名称与第 {name_rows[name]} 行重复，请合并或更正。")
                 if name:
                     name_rows[name] = number
-                people.append(Person(name, amount))
+                people[number] = Person(name, amount)
             except GuardError as exc:
                 raise GuardError(f"第 {number} 行：{exc}") from exc
     return people
 
 
-def read_people_workbook(path: str | Path, *, allow_unassigned=False) -> list[Person]:
-    """Read the uniquely headed quota sheet without changing the input file.
+def _elements(parent, local_name):
+    return (child for child in parent.childNodes if child.namespaceURI == SHEET_MAIN_NS
+            and child.localName == local_name)
 
-    Names, column order, styles and numeric display formats do not matter. Blank
-    rows and extra columns with formatting only are ignored. Formulas are never
-    executed; only saved numeric caches may supply amounts. Missing results are
-    errors, never zero. The caller separately enforces its configured person count.
-    By default, require names for nonnegative amounts. The editor's canonical
-    table and normal roster import both allow validated unnamed draft rows.
-    Recovery callers can keep the stricter validation.
-    """
+
+def _insert(parent, name, before=None):
+    qualified = f"{parent.prefix}:{name}" if parent.prefix else name
+    element = parent.ownerDocument.createElementNS(SHEET_MAIN_NS, qualified)
+    return parent.insertBefore(element, before)
+
+
+def _write_values(row, number, changes):
+    cells = {}
+    column = 0
+    for cell in _elements(row, "c"):
+        address = cell.getAttribute("r")
+        if address:
+            column = column_index_from_string(coordinate_from_string(address)[0])
+        else:
+            column += 1
+            cell.setAttribute("r", f"{get_column_letter(column)}{number}")
+        cells[column] = cell
+    for column, value in sorted(changes.items()):
+        cell = cells.get(column)
+        if cell is None:
+            if not value:
+                continue
+            following = next((cells[index] for index in sorted(cells) if index > column),
+                             next(_elements(row, "extLst"), None))
+            cell = _insert(row, "c", following)
+            cell.setAttribute("r", f"{get_column_letter(column)}{number}")
+            cells[column] = cell
+        for child in tuple(cell.childNodes):
+            if child.namespaceURI == SHEET_MAIN_NS and child.localName in {"f", "v", "is"}:
+                cell.removeChild(child).unlink()
+        if cell.hasAttribute("t"):
+            cell.removeAttribute("t")
+        if value:
+            cell.setAttribute("t", "inlineStr")
+            inline = _insert(cell, "is", next(_elements(cell, "extLst"), None))
+            _insert(inline, "t").appendChild(cell.ownerDocument.createTextNode(value))
+
+
+@dataclass
+class PeopleWorkbook:
+    data: bytes
+    sheet_path: str
+    columns: tuple[int, int]  # One-based worksheet coordinates.
+    rows: dict[int, Person]
+
+    def write(self, path: Path, people: list[Person]):
+        """Edit only managed cell values, retaining other OOXML package parts verbatim."""
+        if people == list(self.rows.values()):
+            path.write_bytes(self.data)
+            return
+        with ZipFile(BytesIO(self.data)) as original, ZipFile(path, "w") as target:
+            target.comment = original.comment
+            for entry in original.infolist():
+                data = original.read(entry)
+                if entry.filename == self.sheet_path:
+                    with parseString(data) as document:
+                        self._edit_sheet(document, people)
+                        data = document.toxml(encoding="utf-8")
+                target.writestr(entry, data)
+
+    def _edit_sheet(self, document, people):
+        sheet = document.documentElement
+        sheet_data = next(_elements(sheet, "sheetData"))
+        existing = {}
+        number = 0
+        for row in _elements(sheet_data, "row"):
+            number = int(row.getAttribute("r") or (number + 1))
+            existing[number] = row
+            if not row.hasAttribute("r"):
+                row.setAttribute("r", str(number))
+        positions = list(self.rows)
+        last = positions[-1] if positions else 1
+        positions.extend(range(last + 1, last + 1 + max(0, len(people) - len(positions))))
+        # Sparse worksheets can have formatted rows far below the roster. Keep
+        # those positions, blank separators, and existing per-cell metadata.
+        following = iter(existing.items())
+        next_row = next(following, None)
+        for number, person in zip_longest(positions, people):
+            previous = self.rows.get(number)
+            if person == previous:
+                continue
+            row = existing.get(number)
+            if row is None:
+                while next_row is not None and next_row[0] < number:
+                    next_row = next(following, None)
+                row = _insert(sheet_data, "row", next_row[1] if next_row else None)
+                row.setAttribute("r", str(number))
+            changes = {}
+            if not person or not previous or person.name != previous.name:
+                changes[self.columns[0]] = person.name if person else None
+            if not person or not previous or person.amount != previous.amount:
+                # Numeric text preserves precision beyond Excel's 15 digits.
+                changes[self.columns[1]] = str(person.amount) if person else None
+            _write_values(row, number, changes)
+        dimension = next(_elements(sheet, "dimension"), None)
+        if dimension is not None and positions:
+            left, top, right, bottom = range_boundaries(dimension.getAttribute("ref"))
+            if positions[-1] > bottom or max(self.columns) > right:
+                right, bottom = max(right, *self.columns), max(bottom, positions[-1])
+                dimension.setAttribute("ref", f"{get_column_letter(left)}{top}:{get_column_letter(right)}{bottom}")
+
+
+def read_people_snapshot(path: str | Path, *, allow_unassigned=False) -> PeopleWorkbook:
+    """Read a bounded, immutable file snapshot and locate the managed cells."""
     try:
         if type(allow_unassigned) is not bool:
             raise GuardError("待填写行选项必须是明确的开关。")
@@ -130,10 +232,16 @@ def read_people_workbook(path: str | Path, *, allow_unassigned=False) -> list[Pe
             sheet, columns = _select_sheet(workbook)
             cached = load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
             stack.callback(cached.close)
-            return _read_rows(sheet, cached[sheet.title], columns, allow_unassigned=allow_unassigned)
+            rows = _read_rows(sheet, cached[sheet.title], columns, allow_unassigned=allow_unassigned)
+            return PeopleWorkbook(data, sheet._worksheet_path, tuple(i + 1 for i in columns), rows)
     except GuardError:
         raise
     except PermissionError as exc:
         raise GuardError("表格暂时无法读取，请先在 Excel/WPS 中保存并关闭，再重试。") from exc
     except Exception as exc:
         raise GuardError("表格无法读取，请确认是完整保存的 .xlsx 文件。") from exc
+
+
+def read_people_workbook(path: str | Path, *, allow_unassigned=False) -> list[Person]:
+    """Read literal names and numeric amounts (including saved numeric formula caches)."""
+    return list(read_people_snapshot(path, allow_unassigned=allow_unassigned).rows.values())

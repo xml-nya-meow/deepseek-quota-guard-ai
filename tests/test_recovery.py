@@ -15,6 +15,8 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
+from openpyxl import load_workbook
+
 from quota_guard.browser_service import key_fingerprint
 from quota_guard.core import DataStore, GuardError, Person, TZ
 from isolated_app import App
@@ -161,6 +163,18 @@ class RecoveryCoreTests(_LedgerFixture, unittest.TestCase):
         self.assertEqual(self.snapshot_events(), snapshots)
         self.assertEqual(list(self.folder.glob("人员额度-恢复前-*.xlsx.bak")), [])
         self.assertEqual(sum(event["kind"] == "initialized" for event in self.store.events()), 1)
+
+    def test_rebuild_accepts_literal_error_like_name_and_unnamed_drafts(self):
+        self.damage("missing")
+        rows = [Person("#N/A", Decimal(3)), Person("", Decimal(0)), Person("", Decimal("0.01"))]
+        self.store.restore_people(rows, expected_hash=None)
+        self.assertEqual(self.store.read_people(), rows)
+        self.assertEqual([row["status"] for row in self.store.evaluate()][1:], ["unassigned", "unassigned"])
+        book = load_workbook(self.store.workbook_path)
+        try:
+            self.assertEqual(book.active["A2"].data_type, "s")
+        finally:
+            book.close()
 
     def test_restore_rejects_a_table_changed_during_confirmation(self):
         self.damage("corrupt")
@@ -454,6 +468,13 @@ class RecoveryGuiTests(_LedgerFixture, unittest.TestCase):
         damaged = self.store.workbook_path.read_bytes()
         candidate = self.base / "valid-restoration.xlsx"
         candidate.write_bytes(self.workbook_bytes)
+        book = load_workbook(candidate)
+        book.active.append([None, 0])
+        book.active.append([None, "0.015"])
+        book.create_sheet("填写说明")["C5"] = "保留备份中的其他页"
+        book.save(candidate)
+        book.close()
+        candidate_bytes = candidate.read_bytes()
         with patch("quota_guard.ui.filedialog.askopenfilename", return_value=str(candidate)):
             self.app.import_people()
 
@@ -461,11 +482,13 @@ class RecoveryGuiTests(_LedgerFixture, unittest.TestCase):
         self.assertEqual(self.store.load(), self.config)
         self.assertEqual(self.store.unresolved_actions(), [original])
         self.assertEqual(self.snapshot_events(), snapshots)
-        self.assertEqual(self.store.read_people(), self.people)
+        self.assertEqual(self.store.read_people(),
+                         self.people + [Person("", Decimal(0)), Person("", Decimal("0.015"))])
+        self.assertEqual(self.store.workbook_path.read_bytes(), candidate.read_bytes())
         backups = list(self.folder.glob("人员额度-恢复前-*.xlsx.bak"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), damaged)
-        self.assertEqual(candidate.read_bytes(), self.workbook_bytes)
+        self.assertEqual(candidate.read_bytes(), candidate_bytes)
         self.assertFalse(self.app.session_ready)
         self.assertFalse(self.app._collection_is_current())
         self.assertFalse(self.app.observing)

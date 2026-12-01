@@ -1198,11 +1198,11 @@ class App:
         if not path:
             return
         try:
-            from .excel_io import read_people_workbook
+            from .excel_io import read_people_snapshot
             expected = store.recovery_workbook_hash() if recovering else store.workbook_hash()
-            people = read_people_workbook(path, allow_unassigned=not recovering)
+            source = read_people_snapshot(path, allow_unassigned=True)
             # Validate names/count and amounts before presenting a save approval.
-            people = store._validate_people(people, config.people_count, allow_unassigned=not recovering)
+            people = store._validate_people(source.rows.values(), config.people_count, allow_unassigned=True)
             managed = sum(bool(p.name) and p.amount >= 0 for p in people)
             zeros = sum(bool(p.name) and p.amount == 0 for p in people)
             skipped = sum(bool(p.name) and p.amount == -1 for p in people)
@@ -1224,7 +1224,7 @@ class App:
                 if store.workbook_hash() != expected:
                     raise ValueError("表格已改变，请重新导入。")
             elif recovering:
-                store.restore_people(people, expected_hash=expected)
+                store.restore_people(people, expected_hash=expected, source=source)
             else:
                 store.save_people(people, expected_hash=expected, allow_unassigned=True)
             self.validated_hash = None

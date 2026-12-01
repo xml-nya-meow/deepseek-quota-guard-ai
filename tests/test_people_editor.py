@@ -6,8 +6,14 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
-from quota_guard.core import DataStore, GuardError, Person, TZ
+from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
+
+from quota_guard.core import DataStore, GuardError, HEADERS, Person, TZ
+from quota_guard.excel_io import PeopleWorkbook
 from quota_guard.people_editor import PeopleEditorSession
 
 
@@ -100,6 +106,89 @@ class PeopleEditorTests(unittest.TestCase):
                 with self.assertRaises(GuardError):
                     self.session.remove(index)
         self.assert_disk(self.session.baseline)
+
+    def test_edit_undo_and_add_preserve_other_sheets_styles_sparse_rows_and_formula_cache(self):
+        path = self.store.workbook_path
+        book = Workbook()
+        notes = book.active
+        notes.title = '说明'
+        notes['C7'] = '=1+1'
+        sheet = book.create_sheet('自定义人员表')
+        sheet['B1'], sheet['D1'] = HEADERS[1], HEADERS[0]
+        sheet['B4'], sheet['D4'] = '=1+2', '原名'
+        sheet['B4'].number_format = '"¥"0.00'
+        sheet['D4'].comment = Comment('请保留', '使用人')
+        sheet['C8'].comment = Comment('格式区备注', '使用人')
+        sheet.freeze_panes = 'D4'
+        sheet.column_dimensions['D'].width = 40
+        book.save(path)
+        book.close()
+        with ZipFile(path) as package:
+            parts = {name: package.read(name) for name in package.namelist()}
+        managed = 'xl/worksheets/sheet2.xml'
+        worksheet = ElementTree.fromstring(parts[managed])
+        worksheet.find('.//{*}c[@r="B4"]/{*}v').text = '3'
+        parts[managed] = ElementTree.tostring(worksheet, encoding='utf-8')
+        with ZipFile(path, 'w') as package:
+            for name, data in parts.items():
+                package.writestr(name, data)
+        session = PeopleEditorSession(self.store)
+        self.assertEqual(session.rows, (self.person('原名', '3'),))
+        session.update(0, self.person('#N/A', '3'))
+        session.add(self.person('#REF!', '0.000000000000000001'))
+        self.assert_disk(session.rows)
+        with ZipFile(path) as package:
+            self.assertEqual({name: package.read(name) for name in package.namelist() if name != managed},
+                             {name: data for name, data in parts.items() if name != managed})
+        book = load_workbook(path)
+        try:
+            sheet = book['自定义人员表']
+            self.assertEqual((sheet['D4'].value, sheet['D4'].data_type), ('#N/A', 's'))
+            self.assertEqual((sheet['D5'].value, sheet['D5'].data_type), ('#REF!', 's'))
+            self.assertEqual(sheet['B4'].value, '=1+2')
+            self.assertEqual(sheet['B4'].number_format, '"¥"0.00')
+            self.assertEqual(sheet['B5'].value, '1E-18')
+            self.assertEqual(sheet['D4'].comment.text, '请保留')
+            self.assertEqual(sheet['C8'].comment.text, '格式区备注')
+            self.assertEqual(sheet.column_dimensions['D'].width, 40)
+            self.assertIsNone(sheet['D2'].value)
+            self.assertEqual(sheet.freeze_panes, 'D4')
+        finally:
+            book.close()
+        session.undo()
+        session.undo()
+        self.assert_disk([self.person('原名', '3')])
+
+    def test_failed_candidate_readback_never_replaces_original_or_advances_history(self):
+        path = self.store.workbook_path
+        before = path.read_bytes()
+        events = self.store.events()
+        # Model a writer that silently serializes the wrong rows.
+        with patch.object(PeopleWorkbook, 'write', lambda _, temp, rows: temp.write_bytes(before)):
+            with self.assertRaisesRegex(GuardError, '回读'):
+                self.session.update(0, self.person('#N/A'))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.store.events(), events)
+        self.assertFalse(self.session.can_undo)
+        self.assertEqual(list(self.store.folder.glob('.quota-*.xlsx')), [])
+
+    def test_external_change_during_staging_preserves_the_external_copy(self):
+        path = self.store.workbook_path
+        original_write = PeopleWorkbook.write
+        external = Workbook()
+        external.active.append(HEADERS)
+        external.active.append(['并发外部编辑', 4])
+
+        def change_after_staging(source, temp, rows):
+            original_write(source, temp, rows)
+            external.save(path)
+
+        with patch.object(PeopleWorkbook, 'write', change_after_staging):
+            with self.assertRaisesRegex(GuardError, '保存期间'):
+                self.session.update(0, self.person())
+        external.close()
+        self.assert_disk([self.person('并发外部编辑', '4')])
+        self.assertFalse(self.session.can_undo)
 
     def test_save_failure_leaves_state_history_and_disk_unchanged(self):
         self.session.update(0, self.person())

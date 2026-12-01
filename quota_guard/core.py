@@ -383,7 +383,8 @@ class DataStore:
         return self._validate_people(read_people_workbook(self.workbook_path, allow_unassigned=True),
                                      config.people_count, allow_unassigned=True)
 
-    def _write_workbook(self, people: list[Person]):
+    @staticmethod
+    def _new_workbook(path: Path, people: list[Person]):
         wb = Workbook()
         ws = wb.active
         ws.title = "人员额度"
@@ -394,35 +395,60 @@ class DataStore:
         ws.column_dimensions["A"].width = 30
         ws.column_dimensions["B"].width = 24
         ws.freeze_panes = "A2"
-        for person in people:
+        for number, person in enumerate(people, 2):
             # Numeric text preserves decimal precision beyond Excel's 15 digits.
             ws.append([person.name, str(person.amount)])
+            ws.cell(number, 1).data_type = "s"
         validation = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="-1")
         validation.promptTitle = "金额说明"
         validation.prompt = "-1 暂不管理；0 停用；正数为个人累计额度。"
         validation.showInputMessage = True
         ws.add_data_validation(validation)
-        validation.add(f"B2:B{max(len(people)+1, 2)}")
+        validation.add("B2:B1048576")
+        try:
+            wb.save(path)
+        finally:
+            wb.close()
+
+    def _write_workbook(self, people: list[Person], *, source=None, before_replace=None):
+        from .excel_io import read_people_workbook
+
         fd, temp = tempfile.mkstemp(prefix=".quota-", suffix=".xlsx", dir=self.folder)
         os.close(fd)
         try:
-            wb.save(temp)
+            if source is None:
+                self._new_workbook(Path(temp), people)
+            else:
+                source.write(Path(temp), people)
+            if read_people_workbook(temp, allow_unassigned=True) != people:
+                raise GuardError("临时表格回读与输入不符，已保留原文件。")
+            if before_replace is not None:
+                before_replace()
             os.replace(temp, self.workbook_path)
         finally:
-            wb.close()
             if os.path.exists(temp):
                 os.unlink(temp)
 
     def save_people(self, people: list[Person], expected_hash: str | None = None, *, allow_unassigned=False):
+        from .excel_io import read_people_snapshot
+
         config = self.load()
         rows = self._validate_people(people, config.people_count, allow_unassigned=allow_unassigned)
-        if expected_hash is not None and expected_hash != self.workbook_hash():
+        source = read_people_snapshot(self.workbook_path, allow_unassigned=True)
+        original_hash = sha256(source.data).hexdigest()
+        if expected_hash is not None and expected_hash != original_hash:
             raise GuardError("表格已被其他软件修改，请重新读取后再保存。")
-        try:
-            self._write_workbook(rows)
-        except OSError as exc:
-            raise GuardError("表格无法保存，请关闭占用它的 Excel/WPS 后重试。") from exc
+
+        def check_current():
+            if self.workbook_hash() != original_hash or self.load() != config:
+                raise GuardError("保存期间人员表或设置已改变，请重新读取后再保存。")
+
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._write_workbook(rows, source=source, before_replace=check_current)
+            except OSError as exc:
+                raise GuardError("表格无法保存，请关闭占用它的 Excel/WPS 后重试。") from exc
             self._event(db, "people_saved", {"workbook_hash": self.workbook_hash(),
                 "people": [{"name": p.name, "amount": str(p.amount)} for p in rows if p.name]})
         self.evaluate()
@@ -437,10 +463,10 @@ class DataStore:
         except FileNotFoundError:
             return None
 
-    def restore_people(self, people: list[Person], *, expected_hash: str | None):
+    def restore_people(self, people: list[Person], *, expected_hash: str | None, source=None):
         """Restore only an unusable workbook; never rebuild the ledger or fees."""
         config = self.load(require_workbook=False)
-        rows = self._validate_people(people, config.people_count)
+        rows = self._validate_people(people, config.people_count, allow_unassigned=True)
         try:
             self.read_people()
         except GuardError:
@@ -459,10 +485,13 @@ class DataStore:
                 stream.write(original)
                 stream.flush()
                 os.fsync(stream.fileno())
-        if self.load(require_workbook=False) != config or self.recovery_workbook_hash() != expected_hash:
-            raise GuardError("恢复期间设置或人员表已改变，未覆盖文件。")
-        self._write_workbook(rows)
+        def check_current():
+            if self.load(require_workbook=False) != config or self.recovery_workbook_hash() != expected_hash:
+                raise GuardError("恢复期间设置或人员表已改变，未覆盖文件。")
+
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._write_workbook(rows, source=source, before_replace=check_current)
             self._event(db, "workbook_restored", {"previous_hash": expected_hash,
                 "workbook_hash": self.workbook_hash(), "backup": backup.name if backup else None})
         self.export_logs()
