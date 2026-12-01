@@ -92,5 +92,107 @@
     "fresh_absence_receipts": 2,
     "audit_records_reconciled": 12
   },
-  "real_platform": "not_performed"
+  "real_platform": "not_performed",
+  "two_target_role_swap": {
+    "opposite_ids_verified": true,
+    "forward": {
+      "batch_size": 2,
+      "actual_post_count": 2,
+      "real_requests": 0,
+      "last_verified_seconds": 174.094,
+      "crossed_to_fee_seconds": {
+        "p50": 37.125,
+        "p95": 49.844,
+        "max": 49.844
+      },
+      "fee_to_submit_seconds": {
+        "p50": 80.125,
+        "p95": 121.609,
+        "max": 121.609
+      },
+      "submit_to_verified_seconds": {
+        "p50": 2.641,
+        "p95": 2.844,
+        "max": 2.844
+      },
+      "model_actions": {
+        "READ": 8,
+        "DELETE": 8,
+        "permits": 2
+      }
+    },
+    "reverse": {
+      "batch_size": 2,
+      "actual_post_count": 2,
+      "real_requests": 0,
+      "last_verified_seconds": 144.078,
+      "crossed_to_fee_seconds": {
+        "p50": 23.328,
+        "p95": 60.046,
+        "max": 60.046
+      },
+      "fee_to_submit_seconds": {
+        "p50": 63.172,
+        "p95": 80.86,
+        "max": 80.86
+      },
+      "submit_to_verified_seconds": {
+        "p50": 1.578,
+        "p95": 3.172,
+        "max": 3.172
+      },
+      "model_actions": {
+        "READ": 8,
+        "DELETE": 6,
+        "permits": 2
+      }
+    }
+  },
+  "frozen_fault_smoke": {
+    "elapsed_seconds": 239.171,
+    "real_requests": 0,
+    "clean_shutdown": true,
+    "faults": [
+      {
+        "fault": "disconnected",
+        "automatic_recovery_seconds": 21.030999999959022
+      },
+      {
+        "fault": "429",
+        "automatic_recovery_seconds": 34.39100000000326
+      },
+      {
+        "fault": "503",
+        "automatic_recovery_seconds": 35.60899999999674
+      },
+      {
+        "fault": "dom_reorder",
+        "automatic_recovery_seconds": 17.73399999999674
+      },
+      {
+        "fault": "model_exit",
+        "automatic_recovery_seconds": 29.67200000002049
+      }
+    ],
+    "fresh_absence_receipts": 2,
+    "backend_deletions": 1,
+    "requests_received": 1,
+    "operation_states": [
+      "pending",
+      "requested",
+      "unknown_result",
+      "absent_verified"
+    ],
+    "crossing_to_apply_seconds": 71.59399999998277,
+    "apply_to_first_absence_seconds": 1.25
+  },
+  "local_full_regression": {
+    "tests": 1477,
+    "skipped": 0,
+    "failures": 0,
+    "errors": 0,
+    "elapsed_seconds": 728.926,
+    "ttk_theme_changed_messages": 17,
+    "invalid_command_name_messages": 0
+  }
 }
