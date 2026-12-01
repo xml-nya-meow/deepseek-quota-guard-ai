@@ -16,6 +16,7 @@ from quota_guard import __version__
 from quota_guard.batch_acceptance import (BatchPlatform, VARIANTS, _build_record, _cross_wave, _request_scope,
                                          _setup_case, _trace_evidence, _verify_batch)
 from quota_guard.operator_fixture import EDIT, LIST, OfflinePlatform
+from quota_guard.operator_acceptance import _compact_action
 from test_operator_fixture import cost_path, delete_payload
 
 
@@ -31,6 +32,21 @@ def scripted_batch_worker(connection, *, config):
 
 
 class BatchTruthTests(unittest.TestCase):
+    def test_compact_trace_preserves_chosen_checkbox_state_without_page_or_input_values(self):
+        task = {'kind': 'READ'}
+        page = {'page_text': 'unrelated page content', 'nodes': [
+            {'ref': 'r7', 'role': 'button', 'text': 'Another control'},
+            {'ref': 'r2', 'role': 'checkbox', 'text': 'Select Cedar', 'checked': False,
+             'value': 'unrelated input', 'context': 'unrelated row'},
+        ]}
+        action = {'tool': 'act_on_node', 'arguments': {'action': 'click', 'ref': 'r2'}}
+        self.assertEqual(_compact_action(task, page, action), {
+            'kind': 'model_action', 'phase': 'READ', 'tool': 'act_on_node', 'action': 'click',
+            'control': {'role': 'checkbox', 'label': 'Select Cedar', 'checked': False}})
+        page['nodes'][1]['checked'] = True
+        self.assertTrue(_compact_action(task, page, action)['control']['checked'])
+        self.assertNotIn('control', _compact_action(task, page, {'tool': 'poll_action'}))
+
     def make_case(self, size, reverse=False):
         platform = OfflinePlatform(variant=VARIANTS[size])
         return platform, _setup_case(platform, size, reverse)
@@ -204,6 +220,7 @@ class BatchLoopbackWorkflowTests(unittest.TestCase):
             self.assertTrue(outcome['passed'], outcome.get('error', outcome))
             self.assertTrue(outcome['cleanup_passed'])
             self.assertTrue(outcome['network_isolation']['passed'])
+            self.assertIsInstance(outcome['fixture_seed'], int)
             self.assertEqual(outcome['real_requests'], 0)
             self.assertEqual(outcome['actual_post_count'], 2)
             self.assertCountEqual(outcome['timing_by_key'], outcome['submitted_tracking_ids'])

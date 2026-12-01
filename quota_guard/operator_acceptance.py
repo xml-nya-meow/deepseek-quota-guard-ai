@@ -33,6 +33,20 @@ def _write(path, value):
     Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str)+'\n',encoding='utf-8')
 
 
+def _compact_action(task, observation, decision):
+    """Keep just the chosen synthetic control so a batch failure can be replayed."""
+    event = {'kind': 'model_action', 'phase': task['kind'], 'tool': decision['tool']}
+    if decision['tool'] == 'act_on_node':
+        args = decision['arguments']
+        event['action'] = args['action']
+        node = next((node for node in observation['nodes'] if node['ref'] == args['ref']), None)
+        if node is not None:
+            event['control'] = {'role': node['role'], 'label': node['text'][:96]}
+            if 'checked' in node:
+                event['control']['checked'] = node['checked']
+    return event
+
+
 def _offline_worker(connection, *, config):
     """Spawned under the unchanged production browser Job and IPC protocol."""
     import quota_guard.browser_service as service_module
@@ -110,8 +124,8 @@ def _offline_worker(connection, *, config):
             result=super().decide(task,observation,history,deadline=deadline)
             # Synthetic public controls only, never enabled in normal startup.
             if config.get('compact_trace'):
-                trace({'kind':'model_action','phase':task['kind'],'tool':result['tool'],
-                       'pid':self._server.pid,'at':time.monotonic(),'elapsed':time.monotonic()-started})
+                event = _compact_action(task, observation, result)
+                trace({**event, 'pid':self._server.pid,'at':time.monotonic(),'elapsed':time.monotonic()-started})
             else:
                 trace({'kind':'model_action','task':task,'action':result,
                        'observation':observation,'elapsed':time.monotonic()-started})

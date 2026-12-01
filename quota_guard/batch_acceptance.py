@@ -225,7 +225,8 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
     ResponsibilityGate(registry).initialize([store])
     result = {'passed': False, 'batch_size': size, 'targets': targets, 'platform': 'loopback',
               **_build_record(),
-              'variant': platform.variant, 'reverse': reverse, 'waves': case.waves, 'names': case.names,
+              'variant': platform.variant, 'fixture_seed': platform.seed, 'reverse': reverse,
+              'waves': case.waves, 'names': case.names,
               'control_pairs': case.pairs, 'below_budget_controls': case.controls,
               'excluded_paid_control': platform.control_id}
     driver = None

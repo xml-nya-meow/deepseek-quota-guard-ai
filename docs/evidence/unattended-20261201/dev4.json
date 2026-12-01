@@ -248,5 +248,18 @@
     "elapsed_from_first_wave_to_last_verified_seconds": 1118.265,
     "real_requests": 0
   },
+  "extracted_batch_thirty": {
+    "passed": false,
+    "exit_code": 1,
+    "variant": "heldout_review",
+    "stage": "initial_fee_collection",
+    "reason": "AI_TIMEOUT",
+    "read_model_actions": 10,
+    "received_cost_requests": 0,
+    "actual_posts": 0,
+    "real_requests": 0,
+    "cleanup_passed": true
+  },
+  "hundred_simultaneous": "not_started_after_thirty_failed",
   "real_platform": "not_tested"
 }
