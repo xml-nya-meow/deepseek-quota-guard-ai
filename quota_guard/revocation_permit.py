@@ -12,6 +12,7 @@ from threading import Event, Lock
 import time
 import uuid
 
+from . import MAX_INVENTORY_KEYS
 from .core import GuardError
 
 
@@ -163,7 +164,7 @@ The historical method name also gates the native HTTP submission.
         if (not valid(target_tracking_id)
                 or self.target_tracking_id is not None and self.target_tracking_id != target_tracking_id
                 or not isinstance(known_tracking_ids, (list, tuple, set, frozenset))
-                or not 2 <= len(known_tracking_ids) <= 200
+                or not 2 <= len(known_tracking_ids) <= MAX_INVENTORY_KEYS
                 or any(not valid(key) for key in known_tracking_ids)
                 or len(set(known_tracking_ids)) != len(known_tracking_ids)
                 or target_tracking_id not in known_tracking_ids):

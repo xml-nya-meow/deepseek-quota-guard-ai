@@ -19,6 +19,7 @@ import sys
 import time
 import uuid
 
+from . import MAX_INVENTORY_KEYS
 from .core import AccountMismatch, GuardError, _identifier, clean_name
 from .browser_startup import (BrowserStartupError, BrowserTempPathError,
                               check_browser_loopback, is_temp_path_too_long)
@@ -102,10 +103,18 @@ _KEY_TABLE_JS = r"""() => {
     const loading = Array.from(document.querySelectorAll(
         '[aria-busy="true"], [role="progressbar"], [data-loading="true"], .ds-loading, .ds-spinner, .ds-skeleton'
     )).some(visible);
-    const paginated = Array.from(document.querySelectorAll(
-        '.ds-pagination, [aria-label*="pagination" i], [aria-label*="分页"], [aria-label*="next page" i], [data-virtualized], [data-virtual-list]'
-    )).some(visible);
-    if (paginated) return {error: '分页或虚拟列表尚不支持，不能确认完整 Key 列表。', loading};
+    const pagers = Array.from(document.querySelectorAll('.ds-pagination, nav[aria-label*="pagination" i], [role="navigation"][aria-label*="pagination" i], nav[aria-label*="分页"]')).filter(visible);
+    const nextButtons = pagers.length === 1 ? Array.from(pagers[0].querySelectorAll('button')).filter(
+        el=>visible(el) && /^(next( page)?|下[一页]页?)$/i.test((el.getAttribute('aria-label') || el.textContent).trim())) : [];
+    const current = pagers.length === 1 ? pagers[0].querySelectorAll('[aria-current="page"]') : [];
+    let paging = null;
+    if (pagers.length || Array.from(document.querySelectorAll('[aria-label*="next page" i], [aria-label*="pagination" i], [aria-label*="分页"]')).some(visible)) {
+        if (nextButtons.length !== 1 || current.length !== 1 || !/^[1-9]\d*$/.test(current[0].textContent.trim()))
+            return {error: '无法核对列表的当前页和下一页。', loading};
+        paging = {page:Number(current[0].textContent.trim()), last:nextButtons[0].disabled || nextButtons[0].getAttribute('aria-disabled')==='true'};
+    }
+    if (Array.from(document.querySelectorAll('[data-virtualized], [data-virtual-list]')).some(visible))
+        return {error: '当前虚拟表格未提供完整列表。', loading};
     if (Array.from(document.querySelectorAll('input[type="search"]')).some(node => visible(node) && node.value.trim()))
         return {error: '请清除 Key 列表筛选后再读取。', loading};
     const tables = Array.from(document.querySelectorAll('table'));
@@ -134,8 +143,8 @@ _KEY_TABLE_JS = r"""() => {
     const empty = ['暂无数据', '暂无apikeys', '暂无apikey', 'nodata', 'noapikeys'].includes(emptyText);
     if (empty && placeholder)
         rows = [];
-    if (rows.length > 200) return {error: 'Key 行数超出当前已支持的完整列表范围。', loading};
-    return {table_index: index, headers: heads, columns, loading, empty,
+    if (rows.length > """ + str(MAX_INVENTORY_KEYS) + r""") return {error: 'Key 行数超出当前已支持的完整列表范围。', loading};
+    return {table_index: index, headers: heads, columns, loading, empty, paging,
         rows: rows.map(row => readRow(row, columns))};
 }"""
 
@@ -493,6 +502,9 @@ class BrowserService:
             deadline = time.monotonic() + getattr(self, 'key_table_timeout', 12)
             stable_for = getattr(self, 'key_table_stable_seconds', 1.0)
             previous, stable_since = None, None
+            combined_rows = []
+            next_page = 1
+            first_headers = None
             while time.monotonic() < deadline:
                 dismiss_optional_notice(page)
                 if failed:
@@ -501,10 +513,6 @@ class BrowserService:
                 if pending or snapshot.get('loading'):
                     previous, stable_since = None, None
                 else:
-                    # The observed platform renders all (at most 200) keys in a
-                    # native, unpaginated table. Stability supplements completed
-                    # same-origin requests and explicit non-loading state; it
-                    # cannot establish completeness for an unmarked future UI.
                     try:
                         keys = parse_key_table(snapshot)
                     except GuardError:
@@ -517,6 +525,28 @@ class BrowserService:
                         if signature != previous:
                             previous, stable_since = signature, now
                         elif stable_since is not None and now - stable_since >= stable_for:
+                            paging = snapshot.get('paging')
+                            if paging is not None or next_page > 1:
+                                if not paging or paging['page'] != next_page or (next_page > 1 and not keys):
+                                    raise GuardError('分页序号不连续，无法核实完整列表。')
+                                if first_headers is None:
+                                    first_headers = snapshot['headers']
+                                if first_headers != snapshot['headers']:
+                                    raise GuardError('翻页期间 Key 列表字段发生变化。')
+                                combined_rows.extend(snapshot['rows'])
+                                if len(combined_rows) > MAX_INVENTORY_KEYS or (not keys and not paging['last']):
+                                    raise GuardError('分页列表范围无效。')
+                                if not paging['last']:
+                                    pager = page.locator('.ds-pagination:visible, nav[aria-label*="pagination" i]:visible, [role="navigation"][aria-label*="pagination" i]:visible, nav[aria-label*="分页"]:visible')
+                                    pager.get_by_role('button', name=re.compile(r'^(next( page)?|下一页|下页)$', re.I)).click(timeout=1500)
+                                    next_page += 1
+                                    previous, stable_since = None, None
+                                    page.wait_for_function(
+                                        "(n) => Array.from(document.querySelectorAll('[aria-current=page]')).some(e => e.getClientRects().length && e.textContent.trim() === String(n))",
+                                        arg=next_page, timeout=3000)
+                                    continue
+                                snapshot = {**snapshot, 'rows': combined_rows}
+                                keys = parse_key_table(snapshot)
                             self._last_key_snapshot = snapshot
                             self._log('key_list_verified', key_count=len(keys))
                             return keys

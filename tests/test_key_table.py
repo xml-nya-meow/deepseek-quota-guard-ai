@@ -1,5 +1,6 @@
 """Synthetic key-table DOM and parser checks; all external requests are blocked."""
 import html
+import json
 import os
 from pathlib import Path
 import unittest
@@ -196,6 +197,26 @@ class KeyTableTests(unittest.TestCase):
         self.html = document(key_row(), script='fetch("/fixture-list");')
         with self.assertRaises(GuardError):
             self.service._keys()
+
+    def test_large_account_is_not_the_same_as_managed_batch_size(self):
+        count = 301
+        identifiers = [f'a0000000-0000-0000-0000-{i:012x}' for i in range(count)]
+        self.html = document(''.join(key_row('Member', key) for key in identifiers))
+        self.service.key_table_timeout = 4
+        self.assertEqual([row['tracking_id'] for row in self.service._keys()], identifiers)
+
+    def test_numbered_pages_are_combined_before_confirming_absence(self):
+        pager = ('<nav aria-label="Pagination"><span aria-current="page">1</span>'
+                 '<button aria-label="Next page" id="next">Next</button></nav>')
+        change = ("document.querySelector('#next').onclick = function(){"
+                  "document.querySelector('[aria-current]').textContent='2';"
+                  "document.querySelector('tbody').innerHTML=" + json.dumps(key_row('Target', TARGET)) +
+                  ";this.disabled=true}")
+        self.html = document(key_row('Control', SURVIVOR), extra=pager, script=change)
+        self.service.key_table_timeout = 4
+        self.assertEqual(len(self.service._keys()), 2)
+        self.assertEqual(self.service._verify_revoke('Target', TARGET, {SURVIVOR, TARGET}),
+                         {'absent': False, 'present': True})
 
     def test_prepare_uses_same_parser_for_abbreviated_identity(self):
         self.service.anchor = key_fingerprint([{'name': 'Fixture target', 'tracking_id': TARGET}])

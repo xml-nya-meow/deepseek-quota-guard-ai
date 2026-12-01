@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 
+from . import MAX_INVENTORY_KEYS
 from .core import AccountMismatch, GuardError, _safe_detail
 from .revocation_permit import DeletePermit, KeyInspectionError, RevocationNotSubmitted
 from .operator_status import AI_COLLECTION_REASONS, OperatorCollectionError
@@ -224,7 +225,7 @@ def _inspection_result(value, expected):
             or value.get('preflight_passed') is not True
             or not isinstance(value.get('name'), str) or not 0 < len(value['name']) <= 512
             or not isinstance(value.get('tracking_id'), str) or len(value['tracking_id']) != 36
-            or type(value.get('key_count')) is not int or not 2 <= value['key_count'] <= 200
+            or type(value.get('key_count')) is not int or not 2 <= value['key_count'] <= MAX_INVENTORY_KEYS
             or value['name'] != expected.get('name')
             or value['tracking_id'] != expected.get('tracking_id')):
         raise KeyInspectionError()
@@ -237,7 +238,7 @@ def _identity_read_result(value, expected):
     from .core import clean_name
     args = identity_read_args(expected)
     if (not isinstance(value, dict) or set(value) != {'keys', 'account_id'}
-            or not isinstance(value.get('keys'), list) or not 1 <= len(value['keys']) <= 200):
+            or not isinstance(value.get('keys'), list) or not 1 <= len(value['keys']) <= MAX_INVENTORY_KEYS):
         raise GuardError('只读 Key 核验结果不符合约定，未采用本次结果。')
     keys = []
     for key in value['keys']:

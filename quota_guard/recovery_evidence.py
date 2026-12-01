@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 
+from . import MAX_INVENTORY_KEYS
 from .core import GuardError
 
 
@@ -34,7 +35,7 @@ def validate_recovery_evidence(value, *, target_tracking_id, account_id):
             or value.get('account_id') != account_id):
         raise GuardError('原操作的恢复证据与当前账本或精确目标不一致。')
     known = value.get('known_tracking_ids')
-    if (not isinstance(known, list) or not 2 <= len(known) <= 200
+    if (not isinstance(known, list) or not 2 <= len(known) <= MAX_INVENTORY_KEYS
             or any(not _public_identifier(key, _TRACKING) for key in known)
             or len(set(known)) != len(known) or target_tracking_id not in known):
         raise GuardError('原操作的恢复证据缺少唯一完整目标或既有对照身份。')

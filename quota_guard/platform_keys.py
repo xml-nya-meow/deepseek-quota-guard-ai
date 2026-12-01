@@ -13,6 +13,7 @@ import time
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from . import MAX_INVENTORY_KEYS
 from .core import GuardError
 from .page_notices import dismiss_optional_notice
 from .platform_http import is_cost_endpoint
@@ -510,7 +511,7 @@ class ConsoleKeyManager:
             response = self._context.request.get(LIST_URL, **options)
             data = self._payload(response, LIST_URL)
             rows = data.get('api_keys') if isinstance(data, dict) else None
-            if not isinstance(rows, list) or len(rows) > 1000:
+            if not isinstance(rows, list) or len(rows) > MAX_INVENTORY_KEYS:
                 raise KeyReadError('KEY_LIST_SCHEMA_INVALID')
             entries = []
             for ordinal, row in enumerate(rows, 1):
