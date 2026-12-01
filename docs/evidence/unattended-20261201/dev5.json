@@ -262,5 +262,42 @@
     "worst_target_seconds": 2391.172,
     "last_verified_since_first_wave_seconds": 2391.172
   },
+  "extracted_batch_hundred": {
+    "case": "100",
+    "variant": "direct",
+    "targets": 100,
+    "remaining": 3,
+    "waves": [
+      100
+    ],
+    "actual_posts": 100,
+    "permits": 100,
+    "two_receipts_per_target": true,
+    "real_requests": 0,
+    "cross_to_read": {
+      "p50": 2615.906,
+      "p95": 4844.375,
+      "max": 5167
+    },
+    "read_to_write": {
+      "p50": 192.516,
+      "p95": 5207.235,
+      "max": 6801.313
+    },
+    "write_to_verified": {
+      "p50": 2.125,
+      "p95": 3.094,
+      "max": 3.25
+    },
+    "worst_target_seconds": 7515.828,
+    "last_verified_since_first_wave_seconds": 7515.828
+  },
+  "hundred_target_timing_and_rechecks": {
+    "fee_reads": 147,
+    "pre_permit_cancellations_for_expired_fee": 19,
+    "distinct_targets_rechecked_after_cancellation": 15,
+    "crossing_to_final_verification_seconds": {"p50": 3488.312, "p95": 6993.406, "max": 7515.828},
+    "latest_high_fee_to_submit_seconds": {"p50": 166.235, "p95": 234.609, "max": 244.078}
+  },
   "real_platform": "not_tested"
 }
