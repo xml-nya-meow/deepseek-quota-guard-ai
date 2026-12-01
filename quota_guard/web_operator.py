@@ -362,7 +362,7 @@ _OBSERVE_JS = r"""(includeTables = false) => {
    while(current=walker.nextNode()){const value=current.textContent.trim();if(value)parts.push(value)}
    return scrub(parts.join(' | ')).replace(/\s+/g,' ').trim();};
  const modal=Array.from(document.querySelectorAll('dialog[open],[role=dialog][aria-modal=true]')).find(visible);
- const controls=Array.from(document.querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,[role=button],[role=option],[role=menuitem],[tabindex="0"]'));
+ const controls=Array.from(document.querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,[role=button],[role=checkbox],[role=option],[role=menuitem],[tabindex="0"]'));
  const nodes=[];window.__quotaOperatorNodes=[];
   for(const el of controls){if(!visible(el)||secretCell(el)||el.closest('[data-sensitive],[hidden],[aria-hidden="true"]')||(modal&&!modal.contains(el)))continue;
    const tag=el.tagName.toLowerCase();const type=(el.getAttribute('type')||'').toLowerCase();
@@ -374,9 +374,12 @@ _OBSERVE_JS = r"""(includeTables = false) => {
        const ids=values.join(' ').match(/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/gi)||[];context+=' '+Array.from(new Set(ids)).join(' ');}}
    const label=scrub(el.getAttribute('aria-label')||text(el)||el.getAttribute('placeholder')||el.getAttribute('title')||'');
    window.__quotaOperatorNodes.push(el);
-   nodes.push({tag,role:el.getAttribute('role')||(tag==='a'?'link':tag==='select'?'combobox':tag==='input'?'textbox':'button'),
+   const checkbox = tag==='input' && type==='checkbox';
+   const checked = checkbox ? (el.indeterminate ? 'mixed' : el.checked) : el.getAttribute('aria-checked');
+   nodes.push({tag,role:el.getAttribute('role')||(checkbox?'checkbox':tag==='a'?'link':tag==='select'?'combobox':tag==='input'?'textbox':'button'),
+     ...(checked===null ? {} : {checked:checked==='true' ? true : checked==='false' ? false : checked}),
      text:label,context,input_type:type,disabled:!!el.disabled||el.getAttribute('aria-disabled')==='true',
-     value:tag==='input'||tag==='select'?scrub(el.value):null,
+     value:!checkbox&&(tag==='input'||tag==='select')?scrub(el.value):null,
      options:tag==='select'?Array.from(el.options).map(o=>({value:scrub(o.value),text:scrub(o.text)})):null});}
   const main=document.querySelector('main,[role=main]')||document.body;
   const snapshot={nodes,page_text:text(modal||main),readiness:{document_state:document.readyState,main_present:!!main,

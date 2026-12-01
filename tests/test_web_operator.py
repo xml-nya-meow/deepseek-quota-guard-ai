@@ -108,6 +108,20 @@ class OperatorBrowserTests(unittest.TestCase):
 
     def writes(self):return [e for e in self.platform.events if e['kind']=='post_arrival']
 
+    def test_observation_exposes_checkbox_state_and_detects_change_before_click(self):
+        self.page.set_content('<main><input type="checkbox" aria-label="Include member">'
+                              '<span role="checkbox" aria-label="Include group" aria-checked="mixed">Group</span></main>')
+        view = self.operator._observe()
+        member, group = view['nodes']
+        self.assertEqual((member['role'], member['checked'], member['value']), ('checkbox', False, None))
+        self.assertEqual((group['role'], group['checked']), ('checkbox', 'mixed'))
+        self.page.locator('input').check()
+        with self.assertRaises(WebOperatorError) as error:
+            self.operator._action({'tool': 'act_on_node', 'arguments': {'ref': member['ref'], 'action': 'click'}},
+                                  view, time.monotonic()+3)
+        self.assertEqual(error.exception.reason_code, 'AI_OPERATOR_STALE_REFERENCE')
+        self.assertTrue(self.operator._observe()['nodes'][0]['checked'])
+
     def test_exact_date_cost_requires_actual_model_actions_and_hides_secret_column(self):
         first=(datetime.now(TZ)-timedelta(days=1)).date().isoformat()
         url,payload=self.operator.read_cost(first,self.platform.today,[self.platform.target_id],deadline=time.monotonic()+15)

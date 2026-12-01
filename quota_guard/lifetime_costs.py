@@ -1,10 +1,14 @@
 """Bounded creation-to-observation cost reads; no account-wide fallback."""
+from collections import deque
 from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
 import json
 import time
+from uuid import uuid4
+import zlib
 
+from . import MAX_INVENTORY_KEYS
 from .core import TZ
 from .cost_parser import parse_cost_response
 from .platform_http import CostReadError, normalize_cost_scope
@@ -12,9 +16,30 @@ from .platform_http import CostReadError, normalize_cost_scope
 
 CHUNK_DAYS = 30
 MAX_REQUESTS = 256
-# Leave headroom inside the existing 90-second isolated-worker deadline for
-# an in-flight 20-second GET and final metadata/DOM verification.
+# Native one-shot adapters keep their original shared time budget.
 MAX_READ_SECONDS = 45
+# Keep the current day and the preceding week in one exact live query. Older
+# blocks have stable boundaries, including when a ledger reopens on a new day.
+RECENT_DAYS = 7
+HISTORY_DAYS = CHUNK_DAYS - RECENT_DAYS
+ROUND_TARGET_SECONDS = 75
+
+
+def encode_checkpoint(state):
+    """The same compact blob goes through IPC and into its own SQLite table."""
+    return zlib.compress(json.dumps(state, separators=(',', ':')).encode(), level=1)
+
+
+def decode_checkpoint(blob):
+    if not blob or isinstance(blob, dict):
+        return blob or {}
+    if not isinstance(blob, bytes):
+        return {}
+    try:
+        state = json.loads(zlib.decompress(blob))
+    except (ValueError, zlib.error):
+        return {}
+    return state if isinstance(state, dict) else {}
 
 
 def creation_periods(origins, end_date, observed_wall):
@@ -24,7 +49,7 @@ def creation_periods(origins, end_date, observed_wall):
                 or type(observed_wall) not in (int, float)
                 or datetime.fromtimestamp(observed_wall, TZ).date() != last):
             raise ValueError()
-        normalize_cost_scope(list(origins))
+        normalize_cost_scope(list(origins), max_keys=MAX_INVENTORY_KEYS)
         periods = {}
         for key, stamp in origins.items():
             if type(stamp) is not int or not 0 < stamp <= observed_wall:
@@ -55,6 +80,190 @@ def _read_plan(periods):
                                     reason_code='LIFETIME_QUERY_LIMIT')
             cursor = end + timedelta(days=1)
     return plan
+
+
+def _read_segment(reader, start, end, keys):
+    url, payload = reader.read(start, end, tracking_ids=list(keys))
+    try:
+        amounts = parse_cost_response(payload, url, start, end, tracking_ids=keys)
+    except CostReadError as exc:
+        if exc.reason_code != 'NO_USAGE_DATA':
+            raise
+        amounts = {}
+    digest = sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+    return amounts, digest
+
+
+def _observation_source(content, previous_content, previous_source):
+    if content == previous_content and previous_source:
+        return previous_source
+    # Start a new observed lineage when a checkpoint has been lost. Continued
+    # reads of identical evidence reuse its source, including after a restart.
+    prefix = previous_source or uuid4().hex
+    return sha256((prefix + content).encode()).hexdigest()
+
+
+def read_scoped_period_round(reader, start, end, keys, rotation, *, started_monotonic,
+                             max_requests=MAX_REQUESTS, target_seconds=ROUND_TARGET_SECONDS):
+    """Read the legacy ledger's exact configured range via single-key controls."""
+    ordered = sorted(keys)
+    cursor = rotation.get('last_key', '')
+    split = next((i for i, key in enumerate(ordered) if key > cursor), 0)
+    totals, evidence, first_observed = {}, {}, None
+    for ordinal, key in enumerate((ordered[split:] + ordered[:split])[:max_requests]):
+        if ordinal and time.monotonic() - started_monotonic >= target_seconds:
+            break
+        observed = (time.time(), time.monotonic())
+        rotation['last_key'] = key
+        amounts, digest = _read_segment(reader, start, end, (key,))
+        evidence[key] = digest
+        if amounts:
+            totals.update(amounts)
+            if first_observed is None:
+                first_observed = observed
+    if not totals:
+        raise CostReadError('指定受管 Key 在所选期间暂无费用明细。', reason_code='NO_USAGE_DATA', retryable=True)
+    content = sha256(json.dumps([start, end, ordered, evidence], sort_keys=True).encode()).hexdigest()
+    source = _observation_source(content, rotation.get('content'), rotation.get('source'))
+    rotation.update(content=content, source=source)
+    return totals, source, first_observed
+
+
+def _rolling_segments(period):
+    start = date.fromisoformat(period['start_date'])
+    end = date.fromisoformat(period['end_date'])
+    while (end - start).days >= CHUNK_DAYS:
+        next_start = start + timedelta(days=HISTORY_DAYS)
+        yield start.isoformat(), (next_start - timedelta(days=1)).isoformat(), False
+        start = next_start
+    yield start.isoformat(), end.isoformat(), True
+
+
+def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
+                        started_monotonic, max_requests=MAX_REQUESTS,
+                        target_seconds=ROUND_TARGET_SECONDS, retry_turns=None):
+    """Advance a bounded round. The caller saves the returned checkpoint only
+    after a second inventory and creation-time check. Every open interval used
+    in a published total was read in this call. Prior open intervals never seal
+    themselves, even when their last day is now in the past.
+    """
+    prior = decode_checkpoint(checkpoint)
+    if prior.get('account_id') != account_id:
+        prior = {}
+    records = {}
+    intervals = {}
+    history = []
+    current = []
+    # Scheduling hints for failed reads carry no amounts, receipts or authority.
+    retry_turns = {} if retry_turns is None else retry_turns
+    sequence = max(prior.get('sequence', 0), max(retry_turns.values(), default=0))
+    missing = {}
+    for key, period in sorted(periods.items()):
+        saved = prior.get('records', {}).get(key, {})
+        if saved.get('created_at') != period['created_at'] or saved.get('name') != names[key]:
+            saved = {}
+        cells = {}
+        records[key] = {'created_at': period['created_at'], 'name': names[key], 'cells': cells}
+        intervals[key] = list(_rolling_segments(period))
+        missing[key] = 0
+        for start, end, live in intervals[key]:
+            cell = saved.get('cells', {}).get(start, {})
+            # A moving tail with a different end may only carry its turn in
+            # the queue. A historical slot must have been read as history.
+            if cell.get('end') == end and cell.get('live') is live:
+                cells[start] = cell
+            turn = max(cell.get('turn', 0), retry_turns.get((key, start, end), 0))
+            item = (turn, key, start, end)
+            if live:
+                current.append(item)
+            else:
+                if cells.get(start, {}).get('amount') is None:
+                    missing[key] += 1
+                history.append(item)
+    # Oldest attempt first. Among unseen segments finish one key's history
+    # first, so a large roster can produce usable totals during backfill.
+    backfill = [item for item in history
+                if records[item[1]]['cells'].get(item[2], {}).get('amount') is None]
+    oldest_verified = min((item for item in history
+                           if records[item[1]]['cells'].get(item[2], {}).get('amount') is not None),
+                          default=None)
+    # Check one previously verified block per round. Rotate this audit even
+    # when an unrelated Key has permanently empty historical intervals.
+    history = deque(sorted(backfill))
+    current.sort()
+    live_reads = {}
+    count = len(current) + len(history) + int(oldest_verified is not None)
+    emit('lifetime_query_planned', count=len(periods), segment_count=count)
+    for ordinal in range(1, min(max_requests, count) + 1):
+        if ordinal > 1 and time.monotonic() - started_monotonic >= target_seconds:
+            break
+        ready_index = next((i for i, (_, key, _, _) in enumerate(current) if not missing[key]), None)
+        # Reserve regular turns for history, including already witnessed blocks.
+        # The persisted sequence also rotates when a slow round fits one request.
+        have_history = bool(history) or oldest_verified is not None
+        # During backfill, sample current intervals regularly as well. Once a
+        # complete total is within reach, give its live interval two of three
+        # turns. On a slow machine the rotation continues in the next process.
+        live_turn = sequence % 3 != 1 if ready_index is not None else sequence % 3 == 0
+        live = bool(current) and (not have_history or live_turn)
+        if live:
+            _, key, start, end = current.pop(ready_index if ready_index is not None else 0)
+        elif oldest_verified is not None and (not history or sequence % 12 < 3):
+            _, key, start, end = oldest_verified
+            oldest_verified = None
+        else:
+            _, key, start, end = history.popleft()
+        emit('lifetime_segment_started', segment_index=ordinal, segment_count=count,
+             count=1, start_date=start, end_date=end)
+        observed = (time.time(), time.monotonic())
+        slot = (key, start, end)
+        try:
+            amounts, digest = _read_segment(reader, start, end, (key,))
+        except CostReadError as exc:
+            if exc.retryable:
+                retry_turns[slot] = sequence + 1
+            raise
+        retry_turns.pop(slot, None)
+        amount = amounts.get(key)
+        sequence += 1
+        cells = records[key]['cells']
+        if live:
+            live_reads[key] = observed
+        else:
+            was_missing = cells.get(start, {}).get('amount') is None
+            missing[key] += int(amount is None) - int(was_missing)
+        cells[start] = {'turn': sequence, 'end': end, 'live': live,
+                        'amount': None if amount is None else format(amount, 'f'),
+                        'digest': digest}
+        emit('lifetime_segment_completed', segment_index=ordinal, segment_count=count,
+             count=int(amount is not None), missing_count=int(amount is None))
+    with localcontext() as context:
+        context.prec = 50
+        totals = {}
+        sources = {}
+        for key in sorted(live_reads):
+            if missing[key]:
+                continue
+            cells = records[key]['cells']
+            if any(cells[start]['amount'] is None for start, _, _ in intervals[key]):
+                continue
+            totals[key] = sum((Decimal(cells[start]['amount']) for start, _, _ in intervals[key]), Decimal(0))
+            sources[key] = [(start, end, cells[start]['digest']) for start, end, _ in intervals[key]]
+    content = prior.get('content', '')
+    source = prior.get('source', '')
+    if totals:
+        digest = sha256(json.dumps([account_id, periods, sources], sort_keys=True).encode()).hexdigest()
+        if digest != content:
+            # A freshly re-observed subset may rotate A -> B -> A. Preserve
+            # repeat-read idempotency and distinguish it from replaying old A.
+            source = _observation_source(digest, content, source)
+            content = digest
+    new_checkpoint = {'account_id': account_id, 'sequence': sequence, 'records': records,
+                      'content': content, 'source': source}
+    # Only the open intervals of the returned keys contribute to action age.
+    # This conservative timestamp precedes even the model's first page action.
+    first_live_read = min((live_reads[key] for key in totals), key=lambda pair: pair[1], default=None)
+    return totals or None, source if totals else '', new_checkpoint, first_live_read
 
 
 def read_lifetime_costs(reader, periods, *, emit=None, started_monotonic=None,
@@ -88,20 +297,13 @@ def read_lifetime_costs(reader, periods, *, emit=None, started_monotonic=None,
             check_time()
             emit('lifetime_segment_started', segment_index=ordinal, segment_count=len(plan),
                  count=len(keys), start_date=start, end_date=end)
-            url, payload = reader.read(start, end, tracking_ids=list(keys))
+            amounts, digest = _read_segment(reader, start, end, keys)
             check_time()
-            try:
-                amounts = parse_cost_response(payload, url, start, end, tracking_ids=keys)
-            except CostReadError as exc:
-                if exc.reason_code != 'NO_USAGE_DATA':
-                    raise
-                amounts = {}
             complete.difference_update(set(keys) - set(amounts))
             for key, amount in amounts.items():
                 totals[key] += amount
             sources.append({'start': start, 'end': end, 'scope': keys,
-                            'payload_sha256': sha256(json.dumps(payload, sort_keys=True,
-                                                              default=str).encode()).hexdigest()})
+                            'payload_sha256': digest})
             emit('lifetime_segment_completed', segment_index=ordinal, segment_count=len(plan),
                  count=len(amounts), missing_count=len(set(keys) - set(amounts)))
         check_time()

@@ -56,6 +56,7 @@ class CandidateQueue:
         """End this waiting epoch, without touching any persisted operation."""
         self._scope = None
         self._entries: dict[str, _Candidate] = {}
+        self._not_submitted = {}
         self._last_now = None
 
     def _clock(self, now):
@@ -124,15 +125,23 @@ class CandidateQueue:
             first = (old.first_confirmed if old is not None and old.row["name"] == row["name"]
                      else stamp)
             updated[identity] = _Candidate(row, first, normalized_rates[identity])
+        if self._scope != scope:
+            self._not_submitted.clear()
         self._scope, self._entries, self._last_now = scope, updated, stamp
+
+    def note_not_submitted(self, identity):
+        """Rotate only after the ledger and registry settle a definite non-submission."""
+        if identity in self._entries:
+            self._not_submitted[identity] = self._not_submitted.get(identity, 0) + 1
 
     def _priority(self, identity, candidate, now):
         positive = candidate.rate is not None and candidate.rate > 0
         # copy_negate preserves all supplied digits regardless of Decimal context.
         rate_key = (0 if positive else 1, candidate.rate.copy_negate() if positive else Decimal(0))
+        attempts = self._not_submitted.get(identity, 0)
         if now - candidate.first_confirmed >= self.age_seconds:
-            return (0, candidate.first_confirmed, *rate_key, identity)
-        return (1, *rate_key, candidate.first_confirmed, identity)
+            return (attempts, 0, candidate.first_confirmed, *rate_key, identity)
+        return (attempts, 1, *rate_key, candidate.first_confirmed, identity)
 
     def select(self, *, now=None):
         """Return a copy of the current next row; selection does not dequeue it."""

@@ -98,13 +98,15 @@ class LifetimeUiTests(unittest.TestCase):
         self.assertFalse(self.app.session_ready)
         self.assertEqual({p: p.read_bytes() for p in before}, before)
 
-    def test_invalid_metadata_during_management_stops_without_immediate_read_loop(self):
+    def test_retryable_invalid_metadata_pauses_writes_and_backs_off_before_read(self):
         self.read()
         self.app.observing = self.app.automatic = True
         browser = self.read(totals=None, key_periods={}, reason_code='LIFETIME_METADATA_INVALID', retryable=True)
         self.pump()
-        self.assertFalse(self.app.observing)
+        self.assertTrue(self.app.observing)
         self.assertFalse(self.app.automatic)
+        self.assertGreater(self.app.read_retry_seconds, 0)
+        self.assertIsNotNone(self.app.timer)
         self.assertEqual([action for action, _ in browser.calls], ['collect'])
         self.assertFalse(self.app._collection_is_current())
 

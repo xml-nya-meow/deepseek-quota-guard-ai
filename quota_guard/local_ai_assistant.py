@@ -83,7 +83,8 @@ def case_from_event(event, fields):
             return DiagnosticCase('preflight', code, submission='not_submitted', kind=kind)
         # A list can also be read *after* a submission. An error here proves no submission state.
         return DiagnosticCase('key_list', code, kind=kind)
-    if event in {'collection_unavailable', 'cost_collection_rejected', 'cost_collection_skipped'}:
+    if (event in {'collection_unavailable', 'cost_collection_rejected', 'cost_collection_skipped'}
+            or event == 'automatic_recovery_wait' and fields.get('stage') == 'fee_read'):
         return DiagnosticCase('fee_read', reason if reason in FEE_REASONS else 'UNCLASSIFIED')
     if event in {'collection_application_failed', 'collection_application_completed'}:
         persistence = fields.get('persistence_state')

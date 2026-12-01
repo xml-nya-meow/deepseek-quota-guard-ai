@@ -103,6 +103,12 @@ class PollSchedulingTests(unittest.TestCase):
         app.poll_timer_generation = 0
         app.poll_wait_started = None
         app.poll_interval_seconds = 10
+        app.read_retry_seconds = 0
+        app.server_retry_until = 0
+        app.verified_this_cycle = set()
+        app.deferred_targets = set()
+        app.recovery_streaks = {}
+        app.processing_timer = app.poll_arm_timer = None
         app.poll_interval_var = Value('10')
         app.poll_feedback_var = Value()
         app.status_var = Value()

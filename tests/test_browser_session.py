@@ -137,24 +137,37 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertEqual(self.service.known_keys, {"fixture-known-key"})
         live.context.close.assert_not_called()
 
-    def test_ensure_rebuilds_after_window_close_or_browser_disconnect(self):
-        for closed_page, connected_browser in ((True, True), (False, False)):
-            with self.subTest(page_closed=closed_page, browser_connected=connected_browser):
-                stale, fresh = browser_stack("stale"), browser_stack("fresh")
-                self.install_stack(stale)
-                stale.page.is_closed.return_value = closed_page
-                stale.browser.is_connected.return_value = connected_browser
-                with patch("playwright.sync_api.sync_playwright", return_value=fresh.entry):
-                    self.service._ensure_browser()
+    def test_ensure_reopens_closed_work_page_in_original_context(self):
+        live, replacement = browser_stack("live"), browser_stack("replacement")
+        self.install_stack(live)
+        live.page.is_closed.return_value = True
+        live.context.new_page.return_value = replacement.page
+        with patch("playwright.sync_api.sync_playwright") as launch:
+            self.service._ensure_browser()
+        launch.assert_not_called()
+        self.assertIs(self.service.context, live.context)
+        self.assertIs(self.service.page, replacement.page)
+        self.assertEqual(self.service.anchor, "fixture-account-anchor")
+        self.assertEqual(self.service.known_keys, {"fixture-known-key"})
+        self.assertIsNone(self.service._last_key_snapshot)
+        live.context.new_page.assert_called_once_with()
+        live.context.close.assert_not_called()
+        replacement.page.add_locator_handler.assert_called_once()
 
-                self.assertIs(self.service.page, fresh.page)
-                self.assertIs(self.service.context, fresh.context)
-                self.assertFalse(self.service.anchor)
-                self.assertEqual(self.service.known_keys, set())
-                stale.context.close.assert_called_once_with()
-                stale.browser.close.assert_called_once_with()
-                stale.playwright.stop.assert_called_once_with()
-                fresh.context.new_page.assert_called_once_with()
+    def test_ensure_rebuilds_after_browser_disconnect(self):
+        stale, fresh = browser_stack("stale"), browser_stack("fresh")
+        self.install_stack(stale)
+        stale.browser.is_connected.return_value = False
+        with patch("playwright.sync_api.sync_playwright", return_value=fresh.entry):
+            self.service._ensure_browser()
+        self.assertIs(self.service.page, fresh.page)
+        self.assertIs(self.service.context, fresh.context)
+        self.assertFalse(self.service.anchor)
+        self.assertEqual(self.service.known_keys, set())
+        stale.context.close.assert_called_once_with()
+        stale.browser.close.assert_called_once_with()
+        stale.playwright.stop.assert_called_once_with()
+        fresh.context.new_page.assert_called_once_with()
 
     def test_worker_login_creates_only_one_session_then_disposes_on_shutdown(self):
         fresh = browser_stack("worker-login")

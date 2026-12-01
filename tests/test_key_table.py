@@ -215,6 +215,10 @@ class KeyTableTests(unittest.TestCase):
         self.html = document(key_row('Control', SURVIVOR), extra=pager, script=change)
         self.service.key_table_timeout = 4
         self.assertEqual(len(self.service._keys()), 2)
+        for name, tracking in [('Target', TARGET), ('Control', SURVIVOR)]:
+            row, _, identity = self.service._key_row(name, tracking)
+            self.assertEqual(identity['name'], name)
+            self.assertTrue(row.is_visible())
         self.assertEqual(self.service._verify_revoke('Target', TARGET, {SURVIVOR, TARGET}),
                          {'absent': False, 'present': True})
 

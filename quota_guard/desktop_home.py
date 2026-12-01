@@ -14,6 +14,10 @@ def next_step(app):
         return "保存上次处理记录", "账本里已有原操作。恢复本地保存后可继续核对。", "save_audit", "恢复保存"
     if app.busy or app.pending_start is not None or app.pending_login:
         return "正在处理", "进度与用时显示在窗口底部，处理完成后可继续。", None, ""
+    if app.observing and getattr(app, 'awaiting_login', False):
+        return "等待核验原账户", app.queue_summary_var.get(), "login", "打开登录窗口"
+    if app.observing and not app.automatic:
+        return "等待只读复查", app.queue_summary_var.get(), "report_view", "查看处理记录"
     if app.observing:
         return "全自动管理已开启", app.queue_summary_var.get(), "report_view", "查看处理记录"
     if app.account_mismatch:
@@ -324,7 +328,10 @@ class DesktopHome:
         if app.config:
             count = sum(bool(r.get("name")) and r.get("amount") is not None and r["amount"] >= 0 for r in app.rows)
             period = "各 Key 创建以来累计" if app.config.fee_basis == "key_lifetime" else f"自 {app.config.start_date} 起累计"
-            self.roster_summary.set(f"纳入管理 {count} 人    ·    公共人均额度 ¥{amount_text(app.config.share)}    ·    {period}")
+            latest = f"    ·    最近成功读费 {app.last_fee_read_at}（UTC+8）" if app.last_fee_read_at else ""
+            recovery = app.recovery_status_text()
+            attention = f"\n等待复查：{recovery}" if recovery else ""
+            self.roster_summary.set(f"纳入管理 {count} 人    ·    公共人均额度 ¥{amount_text(app.config.share)}    ·    {period}{latest}{attention}")
         else:
             self.roster_summary.set("新建名单后，这里会列出个人额度、公共额度、累计费用和当前状态。")
         if app.tree.get_children():

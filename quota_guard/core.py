@@ -511,6 +511,45 @@ class DataStore:
         """Return identities not yet retired, without assuming they still exist."""
         return {row["tracking_id"] for row in self.active_bindings(require_workbook=require_workbook)}
 
+    def account_tracking_ids(self) -> set[str]:
+        """Public witnesses for account continuity. Only active bindings may be managed."""
+        config = self.load()
+        with self._connect() as db:
+            return self._account_tracking_ids(db, config.account_id)
+
+    def _account_tracking_ids(self, db, account_id):
+        bindings = dict(db.execute('SELECT tracking_id,active FROM bindings'))
+        active = {key for key, present in bindings.items() if present}
+        row = db.execute("SELECT value FROM meta WHERE key='account_inventory'").fetchone()
+        if row:
+            try:
+                inventory = json.loads(row[0])
+                if (not isinstance(inventory, dict) or inventory.get('account_id') != account_id
+                        or not isinstance(inventory.get('keys'), list)):
+                    raise ValueError
+                known = {_identifier(key) for key in inventory['keys']}
+            except (TypeError, ValueError):
+                raise GuardError('本地账户对照记录无法核验。') from None
+        elif account_id and not active:
+            # Older ledgers may already carry the last prepared inventory.
+            history = self._action_history(db)
+            last = next((event for event in reversed(history) if 'recovery_evidence' in event), None)
+            if not last:
+                return active
+            evidence = self._operation_recovery_evidence(self._operation_history(history, last),
+                tracking_id=last['tracking_id'], account_id=account_id)
+            known = set(evidence['known_tracking_ids'])
+        else:
+            return active
+        return active | (known - bindings.keys())
+
+    def _record_account_inventory(self, db, account, seen_ids):
+        saved_account = db.execute("SELECT value FROM meta WHERE key='account_id'").fetchone()[0]
+        if saved_account and (account != saved_account or not seen_ids.intersection(self._account_tracking_ids(db, account))):
+            raise AccountMismatch('当前完整列表缺少原账户的已知对照，未更新账户绑定。')
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('account_inventory',?)",
+                   (json.dumps({'account_id': account, 'keys': sorted(seen_ids)}),))
+
     def binding_scopes(self) -> dict[str, tuple[tuple[str, bool], ...]]:
         """One read of complete per-person binding scopes, including retired IDs.
 
@@ -563,6 +602,41 @@ class DataStore:
                    for key, period in periods.items()):
                 raise GuardError('同一 Tracking ID 的创建时间发生变化，请核对原始证据。')
         return periods
+
+    def lifetime_checkpoint(self):
+        """Return only progress written for this bound account and ledger."""
+        config = self.load(require_workbook=False)
+        if not config.account_id or config.fee_basis != 'key_lifetime':
+            return None
+        with self._connect() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lifetime_checkpoint'").fetchone():
+                return None
+            row = db.execute("SELECT digest, body FROM lifetime_checkpoint WHERE id=1 AND period_id=? AND account_id=?",
+                             (config.period_id, config.account_id)).fetchone()
+        if row and isinstance(row[1], bytes) and sha256(row[1]).hexdigest() == row[0]:
+            return row[1]
+        # A checkpoint is replaceable by fresh official queries. Never use a
+        # damaged checkpoint as evidence, or change any previously booked fee.
+        return None
+
+    def save_lifetime_checkpoint(self, blob, periods, *, end_date, expected_ids):
+        from .lifetime_costs import decode_checkpoint, encode_checkpoint
+        config = self.load(require_workbook=False)
+        self.validate_lifetime_observation(periods, end_date=end_date, expected_ids=expected_ids)
+        state = decode_checkpoint(blob)
+        if (state.get('account_id') != config.account_id
+                or set(state['records']) != set(periods)
+                or any(state['records'][key]['created_at'] != period['created_at']
+                       for key, period in periods.items())):
+            raise GuardError('历史分段的账户、范围或创建时间与核验结果不一致。')
+        if isinstance(blob, dict):
+            blob = encode_checkpoint(state)
+        with self._connect() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS lifetime_checkpoint(
+                id INTEGER PRIMARY KEY CHECK(id=1), period_id TEXT NOT NULL, account_id TEXT NOT NULL,
+                digest TEXT NOT NULL, body BLOB NOT NULL)''')
+            db.execute("INSERT OR REPLACE INTO lifetime_checkpoint VALUES (1,?,?,?,?)",
+                       (config.period_id, config.account_id, sha256(blob).hexdigest(), blob))
 
     @staticmethod
     def _operation_recovery_evidence(operation: list[dict], *, tracking_id: str, account_id: str):
@@ -650,7 +724,7 @@ class DataStore:
         Recognize the exact old UI-authored intent for existing ledgers, without
         treating arbitrary detail text or missing submission events as evidence.
         """
-        if not history or any('evidence' in event or 'recovery_evidence' in event
+        if not history or any('evidence' in event or 'recovery_evidence' in event or 'responsibility' in event
                               or event.get('requires_reconciliation') is True
                               or event['status'] in {'prepared', 'requested', 'confirmed', 'not_submitted'}
                               for event in history):
@@ -678,12 +752,15 @@ class DataStore:
             pending = []
             for operation in operations.values():
                 latest = operation[-1]
+                read_only = cls._read_only_operation(operation)
                 if (latest['status'] in _UNRESOLVED_ACTIONS or
-                        (latest['status'] == 'present_verified' and not cls._read_only_operation(operation))):
+                        (latest['status'] == 'present_verified' and not read_only)):
+                    if read_only or latest.get('read_only'):
+                        latest = {**latest, 'read_only': read_only}
                     pending.append(latest)
             if pending:
-                # One recovery row per target; preserve the original operation.
-                unresolved.append(max(pending, key=lambda event: event['id']))
+                # A later independent observation cannot hide a possible send.
+                unresolved.append(max(pending, key=lambda event: (not event.get('read_only'), event['id'])))
         return sorted(unresolved, key=lambda event: event['id'])
 
     def unresolved_actions(self) -> list[dict]:
@@ -739,6 +816,7 @@ class DataStore:
                     raw["account_id"] = ""
                     self._write_json(self.config_path, raw)
                 db.execute("DELETE FROM bindings")
+                db.execute("DELETE FROM meta WHERE key='account_inventory'")
                 db.execute("UPDATE meta SET value='' WHERE key='account_id'")
                 self._event(db, "initial_binding_reset", {"previous_account_id": account,
                     "previous_bindings": bindings, "period_id": config.period_id})
@@ -850,6 +928,9 @@ class DataStore:
                     if keep_account:
                         new_db.execute("UPDATE meta SET value=? WHERE key='account_id'", (config.account_id,))
                         new_db.executemany("INSERT INTO bindings VALUES (?,?,?)", bindings)
+                        inventory = source_db.execute("SELECT value FROM meta WHERE key='account_inventory'").fetchone()
+                        if inventory:
+                            new_db.execute("INSERT INTO meta VALUES ('account_inventory',?)", inventory)
                         # Creation identity outlives a fee basis. Switching via
                         # a period ledger must not erase a previously observed
                         # creation timestamp for the same Tracking ID.
@@ -906,8 +987,13 @@ class DataStore:
             bindings = {r[0]: r[1] for r in db.execute("SELECT tracking_id, person FROM bindings")}
             active = {r[0]: r[1] for r in db.execute("SELECT person,tracking_id FROM bindings WHERE active=1")}
             additions = []
+            unresolved = {item['tracking_id'] for item in self._unresolved_records(self._action_history(db))}
             for p in people:
                 matches = by_name.get(p.name, [])
+                if not matches and active.get(p.name) in unresolved and active[p.name] not in seen_ids:
+                    # Only the original verification operation may retire this
+                    # identity. Leave it pending while other fees are refreshed.
+                    continue
                 historical = [key for key, name in bindings.items() if name == p.name]
                 if historical and p.name not in active:
                     if matches:
@@ -922,6 +1008,7 @@ class DataStore:
                     raise GuardError(f"{p.name} 的 Key 已绑定其他人员，拒绝按新名字覆盖历史。")
                 if key_id not in bindings:
                     additions.append((key_id, p.name))
+            self._record_account_inventory(db, account, seen_ids)
             for key_id, name in additions:
                 db.execute("INSERT INTO bindings(tracking_id,person) VALUES (?,?)", (key_id, name))
             if not config.account_id:
@@ -974,6 +1061,7 @@ class DataStore:
             existing = next(((person, active) for key, person, active in bindings if key == selected_id), None)
             if existing is not None and (existing[0] != selected_name or not existing[1]):
                 raise GuardError("选中 Key 已绑定其他人员或已退休，拒绝覆盖既有身份。")
+            self._record_account_inventory(db, account, seen_ids)
             additions = []
             if existing is None:
                 db.execute("INSERT INTO bindings(tracking_id,person) VALUES (?,?)", (selected_id, selected_name))
@@ -1144,6 +1232,23 @@ class DataStore:
                 return row[0] if row else ""
         except sqlite3.Error:
             raise GuardError("无法只读核验当前费用快照，请检查统计库。") from None
+
+    def last_fee_read_at(self) -> str:
+        """Display-only timestamp, never a source of action eligibility."""
+        with self._connect() as db:
+            row = db.execute("SELECT value FROM meta WHERE key='last_fee_read_at'").fetchone()
+        if not row:
+            return ''
+        try:
+            instant = datetime.fromisoformat(row[0])
+            return instant.astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S') if instant.tzinfo else ''
+        except (TypeError, ValueError, OverflowError):
+            return ''
+
+    def remember_fee_read_at(self, instant):
+        with self._connect() as db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('last_fee_read_at',?)",
+                       (instant.isoformat(timespec='seconds'),))
 
     def read_evaluation(self) -> list[dict]:
         """Read current rows for recovery; never reconcile triggers or export."""

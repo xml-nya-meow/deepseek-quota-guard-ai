@@ -389,7 +389,13 @@ class BrowserService:
         if (not getattr(self, '_operator_cleanup_pending', False)
                 and self.context and self.browser and self.page):
             try:
-                if self.browser.is_connected() and not self.page.is_closed():
+                if self.browser.is_connected():
+                    if self.page.is_closed():
+                        self.page = self.context.new_page()
+                        self.page.set_default_timeout(12000)
+                        install_optional_notice_handler(self.page)
+                        self._last_key_snapshot = None
+                        self._log('operator_work_page_reopened')
                     return
             except Exception:
                 pass
@@ -427,12 +433,19 @@ class BrowserService:
         self.page.set_default_timeout(12000)
         install_optional_notice_handler(self.page)
 
+    def _new_operator_runtime(self):
+        return OperatorRuntime(emit=self._log)
+
     def _get_operator_runtime(self, *, deadline):
         if getattr(self, '_operator_cleanup_pending', False):
             raise OperatorError('AI_CLEANUP_PENDING')
         runtime = getattr(self, '_operator_runtime', None)
+        if runtime is not None and getattr(runtime, 'needs_replacement', False) is True:
+            runtime.close()
+            self._operator_runtime = runtime = None
+            self._log('operator_engine_restarting')
         if runtime is None:
-            runtime = self._operator_runtime = OperatorRuntime(emit=self._log)
+            runtime = self._operator_runtime = self._new_operator_runtime()
         self._stage('正在启动本地 4B 操作模型', phase='operator_start')
         runtime.start(deadline=deadline)
         return runtime
@@ -441,6 +454,20 @@ class BrowserService:
         return AIConsoleCostReader(self.context, page=self.page,
             runtime=self._get_operator_runtime(deadline=deadline),
             emit=self._log, stage=self._stage, deadline=deadline)
+
+    def _current_cost_reader(self, identity, deadline):
+        reader = getattr(self, '_cost_reader', None)
+        stale = isinstance(reader, AIConsoleCostReader) and (
+            reader.page is not self.page or getattr(reader.runtime, 'needs_replacement', False) is True)
+        if reader is not None and (stale or getattr(self, '_cost_reader_identity', None) != identity):
+            reader.clear()
+            reader = None
+        if reader is None:
+            reader = self._cost_reader = self._create_cost_reader(deadline=deadline)
+            self._cost_reader_identity = identity
+        if isinstance(reader, AIConsoleCostReader):
+            reader.deadline = deadline
+        return reader
 
     def _login(self):
         self._stage('正在重建登录会话')
@@ -467,6 +494,13 @@ class BrowserService:
         """Packaging check only: start the bundled browser without a network call."""
         self.page.goto('about:blank')
         return {'browser_started': True, 'version': self.browser.version}
+
+    def _next_inventory_page(self, number):
+        pager = self.page.locator('.ds-pagination:visible, nav[aria-label*="pagination" i]:visible, [role="navigation"][aria-label*="pagination" i]:visible, nav[aria-label*="分页"]:visible')
+        pager.get_by_role('button', name=re.compile(r'^(next( page)?|下一页|下页)$', re.I)).click(timeout=1500)
+        self.page.wait_for_function(
+            "(n) => Array.from(document.querySelectorAll('[aria-current=page]')).some(e => e.getClientRects().length && e.textContent.trim() === String(n))",
+            arg=number, timeout=3000)
 
     def _keys(self):
         self._stage('正在核验完整 Key 列表')
@@ -499,13 +533,19 @@ class BrowserService:
         try:
             page.goto(BASE + '/api_keys', wait_until='domcontentloaded')
             page.get_by_role('heading', name='API keys', exact=True).wait_for()
-            deadline = time.monotonic() + getattr(self, 'key_table_timeout', 12)
+            page_timeout = getattr(self, 'key_table_timeout', 12)
+            deadline = time.monotonic() + page_timeout
+            inventory_deadline = time.monotonic() + 35
             stable_for = getattr(self, 'key_table_stable_seconds', 1.0)
             previous, stable_since = None, None
             combined_rows = []
             next_page = 1
             first_headers = None
+            page_fingerprints = []
+            target_pages = {}
             while time.monotonic() < deadline:
+                if self.page.url.split('?', 1)[0].split('#', 1)[0] != BASE + '/api_keys':
+                    raise GuardError('页面已离开 Key 列表，无法核验完整列表。')
                 dismiss_optional_notice(page)
                 if failed:
                     raise GuardError('Key 列表加载请求失败，不能确认完整列表。')
@@ -534,18 +574,18 @@ class BrowserService:
                                 if first_headers != snapshot['headers']:
                                     raise GuardError('翻页期间 Key 列表字段发生变化。')
                                 combined_rows.extend(snapshot['rows'])
+                                page_fingerprints.append(key_fingerprint(keys))
+                                target_pages.update((key['tracking_id'], next_page) for key in keys)
                                 if len(combined_rows) > MAX_INVENTORY_KEYS or (not keys and not paging['last']):
                                     raise GuardError('分页列表范围无效。')
                                 if not paging['last']:
-                                    pager = page.locator('.ds-pagination:visible, nav[aria-label*="pagination" i]:visible, [role="navigation"][aria-label*="pagination" i]:visible, nav[aria-label*="分页"]:visible')
-                                    pager.get_by_role('button', name=re.compile(r'^(next( page)?|下一页|下页)$', re.I)).click(timeout=1500)
                                     next_page += 1
                                     previous, stable_since = None, None
-                                    page.wait_for_function(
-                                        "(n) => Array.from(document.querySelectorAll('[aria-current=page]')).some(e => e.getClientRects().length && e.textContent.trim() === String(n))",
-                                        arg=next_page, timeout=3000)
+                                    self._next_inventory_page(next_page)
+                                    deadline = min(inventory_deadline, time.monotonic() + page_timeout)
                                     continue
-                                snapshot = {**snapshot, 'rows': combined_rows}
+                                snapshot = {**snapshot, 'rows': combined_rows,
+                                            'page_fingerprints': page_fingerprints, 'target_pages': target_pages}
                                 keys = parse_key_table(snapshot)
                             self._last_key_snapshot = snapshot
                             self._log('key_list_verified', key_count=len(keys))
@@ -557,12 +597,28 @@ class BrowserService:
                 page.remove_listener(event, callback)
 
     def _key_row(self, name, tracking_id):
-        snapshot = self.page.evaluate(_KEY_TABLE_JS)
-        keys = parse_key_table(snapshot)
         previous = getattr(self, '_last_key_snapshot', None)
+        if previous is None:
+            raise GuardError('缺少已核验的完整 Key 列表。')
+        target_page = previous.get('target_pages', {}).get(tracking_id)
+        snapshot = self.page.evaluate(_KEY_TABLE_JS)
+        if target_page and (snapshot.get('paging') or {}).get('page') != target_page:
+            self.page.goto(BASE + '/api_keys', wait_until='domcontentloaded')
+            self.page.get_by_role('heading', name='API keys', exact=True).wait_for()
+            for number in range(2, target_page + 1):
+                self._next_inventory_page(number)
+            snapshot = self.page.evaluate(_KEY_TABLE_JS)
+        keys = parse_key_table(snapshot)
         # The table may have been sorted again. Verify the complete identity
-        # set, then locate and recheck the actual row in the current snapshot.
-        if previous is None or key_fingerprint(keys) != key_fingerprint(parse_key_table(previous)):
+        # set for this page from the validated inventory, then recheck the row.
+        if target_page:
+            if ((snapshot.get('paging') or {}).get('page') != target_page or snapshot.get('loading')
+                    or snapshot['headers'] != previous['headers']):
+                raise GuardError('待定位的 Key 分页已变化。')
+            expected = previous['page_fingerprints'][target_page - 1]
+        else:
+            expected = key_fingerprint(parse_key_table(previous))
+        if key_fingerprint(keys) != expected:
             raise GuardError('定位期间 Key 列表发生变化，已停止。')
         matches = [index for index, key in enumerate(keys) if key == {'name': name, 'tracking_id': tracking_id}]
         if len(matches) != 1:
@@ -601,7 +657,7 @@ class BrowserService:
         return {'keys': keys, 'account_id': identity}
 
     def _collect(self, start_date, account_id='', known_keys=(), operation_id='', managed_names=None,
-                 fee_basis='period'):
+                 fee_basis='period', lifetime_checkpoint=None):
         # GUI collection always supplies the validated roster scope. None is
         # retained only for legacy/offline adapter callers, never as a fallback.
         if managed_names is not None:
@@ -614,7 +670,7 @@ class BrowserService:
             if managed_names is None:
                 raise GuardError('创建以来费用读取必须提供明确受管名单。')
             return self._collect_lifetime(start_date, account_id, known_keys,
-                                          operation_id, managed_names)
+                                          operation_id, managed_names, lifetime_checkpoint)
         if fee_basis != 'period':
             raise GuardError('费用统计口径无效，未发送费用请求。')
         self._check_login_ready()
@@ -636,15 +692,7 @@ class BrowserService:
                 if len(matches) > 1:
                     raise GuardError('受管姓名在平台对应多个 Key，未发送费用请求。')
                 selected_ids.extend(matches)
-        reader = getattr(self, '_cost_reader', None)
-        if reader is not None and getattr(self, '_cost_reader_identity', None) != identity:
-            reader.clear()
-            reader = None
-        if reader is None:
-            reader = self._cost_reader = self._create_cost_reader(deadline=started_monotonic + 540)
-            self._cost_reader_identity = identity
-        if isinstance(reader, AIConsoleCostReader):
-            reader.deadline = started_monotonic + 540
+        reader = self._current_cost_reader(identity, started_monotonic + 540)
         result = {'keys': keys, 'account_id': identity, 'totals': None,
                   'start_date': start_date, 'end_date': end,
                   'source_id': '', 'reason_code': 'NOT_COLLECTED', 'retryable': False,
@@ -662,6 +710,7 @@ class BrowserService:
                               message='本次没有可查询的受管 Key，未发送费用请求。')
                 return result
         payload = None
+        rotate_keys = isinstance(reader, AIConsoleCostReader) and selected_ids is not None and len(selected_ids) > 1
         self._log('cost_http_started', start_date=start_date, end_date=end,
                   request_start=int(datetime.fromisoformat(start_date).replace(tzinfo=TZ).timestamp()),
                   request_end=int((datetime.fromisoformat(end).replace(tzinfo=TZ) + timedelta(days=1)).timestamp()),
@@ -675,9 +724,25 @@ class BrowserService:
             else:
                 reader.prepare(self.page, tracking_ids=selected_ids)
             self._stage('正在由本地 4B 操作网页读取指定周期费用')
+            observed = (time.time(), time.monotonic())
             if selected_ids is None:
                 url, payload = reader.read(start_date, end)
                 result['totals'] = parse_cost_response(payload, url, start_date, end)
+            elif rotate_keys:
+                from .lifetime_costs import MAX_REQUESTS, read_scoped_period_round
+                rotation = getattr(self, '_period_rotation', {})
+                if rotation.get('context') != (identity, start_date):
+                    rotation = self._period_rotation = {'context': (identity, start_date)}
+                limit = rotation.get('limit', MAX_REQUESTS)
+                try:
+                    result['totals'], result['source_id'], observed = read_scoped_period_round(
+                        reader, start_date, end, selected_ids, rotation,
+                        started_monotonic=started_monotonic, max_requests=limit)
+                except CostReadError as exc:
+                    if exc.retryable and exc.reason_code != 'NO_USAGE_DATA':
+                        rotation['limit'] = 1
+                    raise
+                rotation['limit'] = min(MAX_REQUESTS, limit + 1)
             else:
                 url, payload = reader.read(start_date, end, tracking_ids=selected_ids)
                 result['totals'] = parse_cost_response(payload, url, start_date, end,
@@ -685,7 +750,9 @@ class BrowserService:
             result['coverage_summary'] = cost_identity_coverage(keys, result['totals'])
             self._log('cost_identity_coverage', fee_id_source='api_key.tracking_id',
                       key_id_source='tracking_id_column', **result['coverage_summary'])
-            result['source_id'] = sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+            if payload is not None:
+                result['source_id'] = sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+            result['fee_observed_wall'], result['fee_observed_monotonic'] = observed
             result['reason_code'] = 'OK'
             result['message'] = '已读取所选周期的有效逐 Key 费用；未提供费用记录的 Key 仍保留未知。'
             self._log('costs_verified', cost_count=len(result['totals']),
@@ -698,6 +765,8 @@ class BrowserService:
                 result['reason_code'] = 'NO_SELECTED_USAGE_DATA'
                 result['message'] = '指定受管 Key 在所选期间暂无费用明细；不代表绑定错误，费用仍未知。'
             result['retryable'] = exc.retryable
+            if exc.retry_after_seconds is not None:
+                result['retry_after_seconds'] = exc.retry_after_seconds
             if exc.reason_code == 'PLATFORM_REJECTED':
                 reader.clear()
             self._log('cost_collection_rejected', reason_code=result['reason_code'], retryable=exc.retryable,
@@ -705,16 +774,18 @@ class BrowserService:
         if key_fingerprint(self._keys()) != self.anchor:
             reader.clear()
             raise GuardError('读取费用期间 Key 列表发生变化，本次结果未应用。')
+        result.update(collection_finished_wall=time.time(), collection_finished_monotonic=time.monotonic())
         return result
 
-    def _collect_lifetime(self, ledger_start, account_id, known_keys, operation_id, managed_names):
+    def _collect_lifetime(self, ledger_start, account_id, known_keys, operation_id, managed_names,
+                          checkpoint=None):
         """Creation-origin billing, bound to fresh HTTP and DOM identities.
 
         ledger_start is only the unchanged local ledger context. Each key's
         actual HTTP period is carried explicitly in key_periods, never inferred
         from that date or silently replaced by the page's default time range.
         """
-        from .lifetime_costs import creation_periods, read_lifetime_costs
+        from .lifetime_costs import MAX_REQUESTS, creation_periods, encode_checkpoint, read_lifetime_round
         from .platform_keys import ConsoleKeyManager, KeyPreparationError, KeyReadError
         self._check_login_ready()
         started_wall, started_monotonic = time.time(), time.monotonic()
@@ -746,15 +817,7 @@ class BrowserService:
                 if not selected:
                     result.update(reason_code='NO_MANAGED_KEYS', message='本次没有可查询的受管 Key，未发送费用请求。')
                     return result
-                reader = getattr(self, '_cost_reader', None)
-                if reader is not None and getattr(self, '_cost_reader_identity', None) != identity:
-                    reader.clear()
-                    reader = None
-                if reader is None:
-                    reader = self._cost_reader = self._create_cost_reader(deadline=started_monotonic + 540)
-                    self._cost_reader_identity = identity
-                if isinstance(reader, AIConsoleCostReader):
-                    reader.deadline = started_monotonic + 540
+                reader = self._current_cost_reader(identity, started_monotonic + 540)
                 try:
                     self._stage('正在只读核验受管 Key 的创建日期')
                     # This metadata read must never visit account-wide usage.
@@ -764,25 +827,28 @@ class BrowserService:
                     self._stage('正在准备本次 AI 费用操作')
                     reader.prepare(self.page, tracking_ids=selected)
                     self._stage('正在分段读取每枚 Key 创建以来的费用')
-                    try:
-                        totals, source = read_lifetime_costs(reader, periods, emit=self._log,
-                                                           started_monotonic=started_monotonic,
-                                                           max_read_seconds=540)
-                    except CostReadError as exc:
-                        if exc.reason_code != 'LIFETIME_PERIOD_INCOMPLETE':
-                            raise
-                        # Even an empty report needs final creation/identity
-                        # evidence before the GUI may retain identity-only state.
-                        totals, source = None, ''
+                    names = {key['tracking_id']: key['name'] for key in keys}
+                    limit = getattr(self, '_lifetime_request_limit', MAX_REQUESTS)
+                    retry_scope = (identity, ledger_start, end)
+                    if getattr(self, '_lifetime_retry_scope', None) != retry_scope:
+                        self._lifetime_retry_scope = retry_scope
+                        self._lifetime_retry_turns = {}
+                    totals, source, progress, first_live_read = read_lifetime_round(
+                        reader, periods, names, identity, checkpoint, emit=self._log,
+                        started_monotonic=started_monotonic, max_requests=limit,
+                        retry_turns=self._lifetime_retry_turns)
                     self._stage('正在复核费用期间的 Key 身份与创建日期')
                     after_origins = manager.read_creation_times(keys, selected, observed_wall=started_wall)
                     if after_origins != origins or key_fingerprint(self._keys()) != self.anchor:
                         raise CostReadError('读取期间 Key 身份或创建日期发生变化，本次结果未应用。',
                                             reason_code='LIFETIME_IDENTITY_CHANGED', retryable=True)
                     result['key_periods'] = periods
+                    result['lifetime_checkpoint'] = encode_checkpoint(progress)
+                    self._lifetime_request_limit = min(MAX_REQUESTS, limit + 1)
                     if totals is None:
                         raise CostReadError('受管 Key 创建以来费用尚无完整分段证据；未知时段未按零元计算。',
                                             reason_code='LIFETIME_PERIOD_INCOMPLETE', retryable=True)
+                    result['fee_observed_wall'], result['fee_observed_monotonic'] = first_live_read
                     result.update(totals=totals, source_id=source, reason_code='OK',
                         coverage_summary=cost_identity_coverage(keys, totals),
                         message='已核验每枚受管 Key 创建以来的费用；缺少完整分段证据的 Key 仍为未知。')
@@ -800,12 +866,22 @@ class BrowserService:
                               fee_basis='key_lifetime', end_date=end)
                 except CostReadError as exc:
                     result.update(reason_code=exc.reason_code, retryable=exc.retryable, message=str(exc))
+                    if exc.retryable and exc.reason_code != 'LIFETIME_PERIOD_INCOMPLETE':
+                        # Do not issue another GET after a rate/network failure
+                        # to verify the partially collected batch. Resume with
+                        # one request so even burst-limited accounts can commit
+                        # verified history, then grow the batch on success.
+                        self._lifetime_request_limit = 1
+                    if exc.retry_after_seconds is not None:
+                        result['retry_after_seconds'] = exc.retry_after_seconds
                     if exc.reason_code != 'LIFETIME_PERIOD_INCOMPLETE':
                         result['key_periods'] = {}
                     if exc.reason_code in {'PLATFORM_REJECTED', 'LIFETIME_IDENTITY_CHANGED'}:
                         reader.clear()
                     self._log('cost_collection_rejected', reason_code=exc.reason_code,
                               retryable=exc.retryable, fee_basis='key_lifetime', end_date=end)
+                result.update(collection_finished_wall=time.time(),
+                              collection_finished_monotonic=time.monotonic())
                 return result
         finally:
             manager.clear()

@@ -9,6 +9,18 @@ from test_browser_session import browser_stack
 
 
 class OperatorLifecycleTests(unittest.TestCase):
+    def test_dead_engine_is_reclaimed_before_next_read_in_original_session(self):
+        service = object.__new__(BrowserService)
+        old, new = Mock(), Mock()
+        old.needs_replacement = True
+        service._operator_runtime = old
+        service._new_operator_runtime = Mock(return_value=new)
+        service._stage = service._log = Mock()
+        self.assertIs(service._get_operator_runtime(deadline=30), new)
+        old.close.assert_called_once_with()
+        new.start.assert_called_once_with(deadline=30)
+        self.assertIs(service._operator_runtime, new)
+
     def setUp(self):
         self.service=object.__new__(BrowserService)
         self.old=browser_stack('owned-old')
