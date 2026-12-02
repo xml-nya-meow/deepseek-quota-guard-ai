@@ -690,7 +690,20 @@ def _batch_view(observation, boxes, command):
         elif selected and node.get('role') == 'link' and node['ref'] in observation.get('reload_links', ()):
             node = {**node, 'would_reset_selection': True}
         nodes.append(node)
-    return {**observation, 'nodes': nodes}
+    return {**observation, 'nodes': nodes, 'batch_selection': True}
+
+
+def _batch_form_state(view):
+    # Fresh references change on every observation. Compare public row IDs,
+    # checked states, dates, commands and feedback in their actual DOM order.
+    return (view['document_epoch'], view['url'], view['page_text'], view['table_layout'],
+            [{k: v for k, v in n.items() if k != 'ref'} for n in view['nodes']])
+
+
+def _batch_action_identity(action, view):
+    args = action['arguments']
+    index = next((i for i, node in enumerate(view['nodes']) if node['ref'] == args.get('ref')), None)
+    return action['tool'], index, {k: v for k, v in args.items() if k != 'ref'}
 
 
 class WebOperator:
@@ -819,12 +832,19 @@ class WebOperator:
             if _row_evidence(layout, old_index) != _row_evidence(fresh['table_layout'], index):
                 raise WebOperatorError('AI_OPERATOR_STALE_REFERENCE')
         timeout = min(1500,int(_remaining(deadline)*1000))
+        result = {'status':'completed'}
         if args['action'] == 'click':
             # Queue one click, so native confirm() can be observed and accepted
             # only by a subsequent model action instead of blocking click().
             activate(fresh.get('confirmation_text'))
             element.evaluate('(el)=>{setTimeout(()=>{if(el.isConnected)el.click()},0)}')
-        elif args['action'] == 'scroll':element.scroll_into_view_if_needed(timeout=timeout)
+        elif args['action'] == 'scroll':
+            before = element.bounding_box() if observation.get('batch_selection') else None
+            element.scroll_into_view_if_needed(timeout=timeout)
+            if before is not None:
+                result['scrolled'] = before != element.bounding_box()
+                if not result['scrolled']:
+                    result['status'] = 'no_change'
         elif args['action'] in ('type','select'):
             before = element.input_value(timeout=timeout)
             if before != args['value']:
@@ -837,8 +857,8 @@ class WebOperator:
                       'changed':before != after}
             return result, {k:node.get(k) for k in ('text','tag','role','context','input_type','value')}
         else:raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
-        return {'status':'completed'}, {k:node[k] for k in ('text','tag','role','context','checked','expanded','has_popup')
-                                       if k in node}
+        return result, {k:node[k] for k in ('text','tag','role','context','checked','expanded','has_popup')
+                        if k in node}
 
     def _wait_ready(self, gate, deadline, *, include_tables=False):
         """Wait only for public page readiness, never for a chosen target row."""
@@ -861,6 +881,8 @@ class WebOperator:
         offer_recovery = False
         reopened = False
         batch_command = None
+        previous_form = previous_action = None
+        repetitions = 0
         try:
             with gate:
                 self.stage('正在准备费用页面' if task['kind']=='READ' else '正在准备 Key 管理页面')
@@ -921,6 +943,14 @@ class WebOperator:
                         checkboxes = _scoped_checkboxes(model_view, task['target_ids'])
                         if batch_command:
                             model_view = _batch_view(model_view, checkboxes, batch_command)
+                            form = _batch_form_state(model_view)
+                            if form != previous_form or gate.inflight:
+                                repetitions = 0
+                            elif repetitions >= 3:
+                                self.emit('operator_batch_no_progress', phase='READ', count=repetitions)
+                                raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
+                            elif repetitions >= 2 and not reopened and self.page.url == BASE + path:
+                                observation['can_reopen_fee_page'] = model_view['can_reopen_fee_page'] = True
                         else:
                             model_view = _preserve_read_selection(model_view, checkboxes, self.history)
                     action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
@@ -936,6 +966,7 @@ class WebOperator:
                                 or not validate_action(tool, action.get('arguments'), observation)[0]):
                             raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
                         reopened = True
+                        repetitions = 0
                         self.page.goto(BASE + path, wait_until='domcontentloaded',
                                        timeout=int(_remaining(deadline, 15) * 1000))
                         if self.page.url != BASE + path:
@@ -946,6 +977,7 @@ class WebOperator:
                         continue
                     if tool == 'report_blocker' and task['kind'] == 'READ' and not offer_recovery and not observation['dialog']:
                         offer_recovery = True
+                        repetitions = 0
                         self.last_action = {'status': 'failed'}
                         self.history.append({'action': action, 'result': self.last_action, 'phase': 'READ'})
                         continue
@@ -963,6 +995,12 @@ class WebOperator:
                             'phase':'browser_action','side_effect':'not_started' if stale else 'not_inferred'}}
                         control=None
                     self.last_action = result
+                    if batch_command:
+                        identity = _batch_action_identity(action, model_view)
+                        if identity != previous_action:
+                            repetitions = 0
+                        repetitions = 0 if result.get('scrolled') or gate.inflight else repetitions + 1
+                        previous_form, previous_action = form, identity
                     if (task['kind'] == 'READ' and control and intent == 'click'
                             and action['arguments']['ref'] in checkboxes):
                         control['row_tracking_id'] = checkboxes[action['arguments']['ref']]

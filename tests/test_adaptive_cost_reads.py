@@ -109,7 +109,7 @@ class AdaptiveBrowserTests(unittest.TestCase):
             checked = sum(n['checked'] is True for n in boxes)
             can_click = lambda n: validate_action('act_on_node', {'action':'click', 'ref':n['ref']}, view)[0]
             self.assertEqual(can_click(reload), checked == 0)
-            self.assertTrue(validate_action('act_on_node', {'action':'scroll', 'ref':reload['ref']}, view)[0])
+            self.assertEqual(validate_action('act_on_node', {'action':'scroll', 'ref':reload['ref']}, view)[0], checked == 0)
             self.assertTrue(can_click(by_text['Date settings']) and can_click(by_text['Dates']))
             self.assertNotIn('private-url-value', json.dumps(view))
             # Replay the observed preference: after two checked rows, take the
@@ -187,6 +187,73 @@ class AdaptiveBrowserTests(unittest.TestCase):
         self.read(list(reversed(self.keys)))
         self.assertEqual(self.queries(), [[self.keys[0]], [self.keys[1]]])
         self.assertTrue(all(len(scope) == 1 for scope in self.model.scopes))
+
+    def check_scroll_loop(self, offscreen):
+        style = 'position:absolute;top:3200px' if offscreen else 'position:fixed;top:8px'
+        html = HTML.replace('</main>', f'<button style="{style}">Details</button></main>')
+        decisions, feedback = [], []
+        normal = self.model.decide
+        def repeat_scroll(task, view, history, *, deadline):
+            decisions.append(view)
+            if not history:
+                return normal(task, view, history, deadline=deadline)
+            if history[-1]['action']['arguments'].get('action') == 'scroll':
+                feedback.append(history[-1]['result']['status'])
+            details = next(n for n in view['nodes'] if n['text'] == 'Details')
+            return {'tool':'act_on_node', 'arguments':{'action':'scroll', 'ref':details['ref']}}
+        with patch('quota_guard.operator_fixture.HTML', html), patch.object(self.model, 'decide', side_effect=repeat_scroll):
+            with self.assertRaises(CostReadError) as error:
+                self.read()
+        self.assertEqual(error.exception.reason_code, 'AI_OPERATOR_UNSUPPORTED')
+        self.assertEqual(len(decisions), 5 if offscreen else 4)
+        self.assertEqual(feedback, (['completed'] if offscreen else []) + ['no_change'] * 2)
+        self.assertTrue(validate_action('reopen_fee_page', {}, decisions[-1])[0])
+        self.assertFalse(self.queries())
+        self.platform.cost_by_id[self.keys[1]] = '7.77'
+        url, payload = self.read(list(reversed(self.keys)))
+        self.assertEqual(self.queries(), [[self.keys[1]]])
+        self.assertEqual(parse_cost_response(payload, url, self.platform.today, self.platform.today,
+                                             tracking_ids=self.keys[1:]), {self.keys[1]:Decimal('7.77')})
+
+    def test_repeated_scroll_to_visible_control_stops_after_three_noops(self):
+        self.check_scroll_loop(False)
+
+    def test_scroll_that_moves_the_viewport_does_not_count_as_a_noop(self):
+        self.check_scroll_loop(True)
+
+    def test_repeated_control_that_changes_date_is_progress_and_other_row_clicks_finish(self):
+        date_step = ("<button onclick=\"let s=document.querySelector('#start');"
+                     "s.value=(s.value===config.today?'2026-01-01':config.today)\">Change start</button>")
+        html = HTML.replace('</main>', date_step + '</main>')
+        decision_dates = []
+        normal = self.model.decide
+        def change_date(task, view, history, *, deadline):
+            decision_dates.append(next(n['value'] for n in view['nodes'] if n['text'] == 'Start date'))
+            if len(history) < 4:
+                control = next(n for n in view['nodes'] if n['text'] == 'Change start')
+                return {'tool':'act_on_node', 'arguments':{'action':'click', 'ref':control['ref']}}
+            return normal(task, view, history, deadline=deadline)
+        with patch('quota_guard.operator_fixture.HTML', html), patch.object(self.model, 'decide', side_effect=change_date):
+            self.read()
+        self.assertEqual(decision_dates[:5], [self.platform.today, '2026-01-01'] * 2 + [self.platform.today])
+        self.assertEqual(self.queries(), [sorted(self.keys)])
+
+    def test_no_progress_offers_single_explicit_recovery_before_fallback(self):
+        normal = self.model.decide
+        actions = []
+        def recover(task, view, history, *, deadline):
+            if not actions or 'reopen' in actions:
+                actions.append('row-or-apply')
+                return normal(task, view, history, deadline=deadline)
+            if validate_action('reopen_fee_page', {}, view)[0]:
+                actions.append('reopen')
+                return {'tool':'reopen_fee_page', 'arguments':{}}
+            actions.append('poll')
+            return {'tool':'poll_action', 'arguments':{}}
+        with patch.object(self.model, 'decide', side_effect=recover):
+            self.read()
+        self.assertEqual(actions, ['row-or-apply', 'poll', 'poll', 'reopen'] + ['row-or-apply'] * 3)
+        self.assertEqual(self.queries(), [sorted(self.keys)])
 
     def test_unrelated_disabled_toolbar_button_falls_back_without_retrying_batch_each_round(self):
         misleading = HTML.replace('apply.disabled=selected.size===0;', 'apply.disabled=false;')

@@ -63,12 +63,10 @@ def compile_action_schema(observation):
         nodes = [n for n in observation.get('nodes', [])
                  if isinstance(n.get('ref'), str) and n['ref'] and not n.get('disabled')
                  and not n.get('date_already_set') and not n.get('selection_already_set')
-                 and not n.get('selection_incomplete')]
+                 and not n.get('selection_incomplete') and not n.get('would_reset_selection')]
         refs = list(dict.fromkeys(n['ref'] for n in nodes))
-        click_refs = list(dict.fromkeys(n['ref'] for n in nodes if not n.get('would_reset_selection')))
-        if click_refs:
-            branches.append(_branch('act_on_node', _args('click', refs=click_refs)))
         if refs:
+            branches.append(_branch('act_on_node', _args('click', refs=refs)))
             branches.append(_branch('act_on_node', _args('scroll', refs=refs)))
         text_refs = [n['ref'] for n in nodes if n.get('tag') == 'input'
                      and n.get('input_type', '').lower() in
