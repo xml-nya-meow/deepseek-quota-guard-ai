@@ -5,13 +5,14 @@ from decimal import Decimal, localcontext
 from hashlib import sha256
 import json
 import time
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 import zlib
 
 from . import MAX_INVENTORY_KEYS
 from .core import TZ
 from .cost_parser import parse_cost_response
-from .platform_http import CostReadError, normalize_cost_scope
+from .platform_http import CostReadError, MAX_ADAPTIVE_KEYS, normalize_cost_scope
 
 
 CHUNK_DAYS = 30
@@ -84,6 +85,10 @@ def _read_plan(periods):
 
 def _read_segment(reader, start, end, keys):
     url, payload = reader.read(start, end, tracking_ids=list(keys))
+    return _parse_segment(url, payload, start, end, keys)
+
+
+def _parse_segment(url, payload, start, end, keys):
     try:
         amounts = parse_cost_response(payload, url, start, end, tracking_ids=keys)
     except CostReadError as exc:
@@ -92,6 +97,25 @@ def _read_segment(reader, start, end, keys):
         amounts = {}
     digest = sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
     return amounts, digest
+
+
+def _candidate_limit(reader, max_requests):
+    # A throttled round probes only its first key.
+    return MAX_ADAPTIVE_KEYS if max_requests > 1 and callable(getattr(type(reader), 'read_available', None)) else 1
+
+
+def _read_candidates(reader, start, end, keys):
+    if len(keys) == 1:
+        return keys, *_read_segment(reader, start, end, keys)
+    url, payload = reader.read_available(start, end, tracking_ids=list(keys))
+    actual = parse_qs(urlsplit(url).query).get('api_key_tracking_id', [])
+    if sorted(actual) == sorted(keys):
+        scope = keys
+    elif actual == [keys[0]]:
+        scope = keys[:1]
+    else:
+        raise CostReadError('费用回执与本次允许的 Key 范围不一致。', reason_code='COST_SCOPE_MISMATCH')
+    return scope, *_parse_segment(url, payload, start, end, scope)
 
 
 def _observation_source(content, previous_content, previous_source):
@@ -105,18 +129,22 @@ def _observation_source(content, previous_content, previous_source):
 
 def read_scoped_period_round(reader, start, end, keys, rotation, *, started_monotonic,
                              max_requests=MAX_REQUESTS, target_seconds=ROUND_TARGET_SECONDS):
-    """Read the legacy ledger's exact configured range via single-key controls."""
+    """Read the legacy ledger's exact configured range using visible controls."""
     ordered = sorted(keys)
     cursor = rotation.get('last_key', '')
     split = next((i for i, key in enumerate(ordered) if key > cursor), 0)
     totals, evidence, first_observed = {}, {}, None
-    for ordinal, key in enumerate((ordered[split:] + ordered[:split])[:max_requests]):
-        if ordinal and time.monotonic() - started_monotonic >= target_seconds:
+    pending = ordered[split:] + ordered[:split]
+    limit = _candidate_limit(reader, max_requests)
+    for ordinal in range(min(max_requests, len(pending))):
+        if not pending or ordinal and time.monotonic() - started_monotonic >= target_seconds:
             break
         observed = (time.time(), time.monotonic())
-        rotation['last_key'] = key
-        amounts, digest = _read_segment(reader, start, end, (key,))
-        evidence[key] = digest
+        rotation['last_key'] = pending[0]
+        actual, amounts, digest = _read_candidates(reader, start, end, pending[:limit])
+        rotation['last_key'] = actual[-1]
+        del pending[:len(actual)]
+        evidence.update(dict.fromkeys(actual, digest))
         if amounts:
             totals.update(amounts)
             if first_observed is None:
@@ -192,11 +220,13 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
     # when an unrelated Key has permanently empty historical intervals.
     history = deque(sorted(backfill))
     current.sort()
+    limit = _candidate_limit(reader, max_requests)
     live_reads = {}
     count = len(current) + len(history) + int(oldest_verified is not None)
     emit('lifetime_query_planned', count=len(periods), segment_count=count)
     for ordinal in range(1, min(max_requests, count) + 1):
-        if ordinal > 1 and time.monotonic() - started_monotonic >= target_seconds:
+        if (not current and not history and oldest_verified is None
+                or ordinal > 1 and time.monotonic() - started_monotonic >= target_seconds):
             break
         ready_index = next((i for i, (_, key, _, _) in enumerate(current) if not missing[key]), None)
         # Reserve regular turns for history, including already witnessed blocks.
@@ -215,30 +245,40 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
             oldest_verified = None
         else:
             _, key, start, end = history.popleft()
+        candidates = [key]
+        if live and limit > 1 and not missing[key]:
+            for _, other_key, other_start, other_end in current:
+                if other_start == start and other_end == end and not missing[other_key]:
+                    candidates.append(other_key)
+                    if len(candidates) == limit:
+                        break
         emit('lifetime_segment_started', segment_index=ordinal, segment_count=count,
-             count=1, start_date=start, end_date=end)
+             count=len(candidates), start_date=start, end_date=end)
         observed = (time.time(), time.monotonic())
-        slot = (key, start, end)
         try:
-            amounts, digest = _read_segment(reader, start, end, (key,))
+            actual, amounts, digest = _read_candidates(reader, start, end, candidates)
         except CostReadError as exc:
             if exc.retryable:
-                retry_turns[slot] = turn + 1
+                retry_turns[(key, start, end)] = turn + 1
             raise
-        retry_turns.pop(slot, None)
-        amount = amounts.get(key)
+        if len(actual) > 1:
+            consumed = set(actual[1:])
+            current = [item for item in current if item[1] not in consumed]
         sequence += 1
-        cells = records[key]['cells']
-        if live:
-            live_reads[key] = observed
-        else:
-            was_missing = cells.get(start, {}).get('amount') is None
-            missing[key] += int(amount is None) - int(was_missing)
-        cells[start] = {'turn': sequence, 'end': end, 'live': live,
-                        'amount': None if amount is None else format(amount, 'f'),
-                        'digest': digest}
+        for key in actual:
+            retry_turns.pop((key, start, end), None)
+            amount = amounts.get(key)
+            cells = records[key]['cells']
+            if live:
+                live_reads[key] = observed
+            else:
+                was_missing = cells.get(start, {}).get('amount') is None
+                missing[key] += int(amount is None) - int(was_missing)
+            cells[start] = {'turn': sequence, 'end': end, 'live': live,
+                            'amount': None if amount is None else format(amount, 'f'),
+                            'digest': digest}
         emit('lifetime_segment_completed', segment_index=ordinal, segment_count=count,
-             count=int(amount is not None), missing_count=int(amount is None))
+             count=len(amounts), missing_count=len(actual) - len(amounts))
     with localcontext() as context:
         context.prec = 50
         totals = {}

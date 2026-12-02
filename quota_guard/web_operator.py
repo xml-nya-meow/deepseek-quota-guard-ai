@@ -17,7 +17,7 @@ from playwright.sync_api import Error as PlaywrightError
 from . import MAX_INVENTORY_KEYS
 from .core import GuardError
 from .platform_http import BASE, COST_PATH, CostReadError, cost_url, normalize_cost_scope, MAX_BODY_BYTES
-from .platform_http import read_retry_after
+from .platform_http import MAX_ADAPTIVE_KEYS, read_retry_after
 from .platform_keys import EDIT_URL, DeleteTarget
 from .operator_contract import MODEL_TOOLS, validate_action, public_ready
 from .operator_runtime import OperatorError
@@ -162,6 +162,7 @@ class OperatorRequestGate:
                  inventory=(), deadline=None, emit=None):
         self.page = page
         self.expected_cost = expected_cost
+        self.batch_read = False
         self.prepared = prepared
         self.permit = permit
         self.inventory = tuple(inventory)
@@ -253,7 +254,11 @@ class OperatorRequestGate:
                 supplied = parse_qs(urlsplit(request.url).query).get('api_key_tracking_id', [])
                 allowed = parse_qs(urlsplit(expected or '').query).get('api_key_tracking_id', [])
                 wrong_target = bool(supplied and set(supplied) - set(allowed))
-                return self._reject(route, 'AI_OPERATOR_SCOPE_REJECTED', fatal=wrong_target, empty=True)
+                # Some visually similar tables submit each row immediately.
+                # An intermediate single-key GET must neither reach the server
+                # nor make us spend the rest of this stage trying more rows.
+                partial = self.batch_read and self.model_action_started and bool(supplied) and set(supplied) < set(allowed)
+                return self._reject(route, 'AI_OPERATOR_SCOPE_REJECTED', fatal=wrong_target or partial, empty=True)
             if method in ('GET', 'HEAD'):
                 if path.startswith(('/api/', '/auth-api/')) and path not in _READ_API_PATHS:
                     return self._reject(route, 'AI_OPERATOR_SCOPE_REJECTED')
@@ -332,6 +337,9 @@ class OperatorRequestGate:
         try:
             if response.status in (401, 403):
                 self.response_error = 'AUTH_REQUIRED';return
+            if self.batch_read and response.status in (400, 422):
+                self.response_retryable = True
+                self.response_error = 'AI_OPERATOR_UNSUPPORTED';return
             if response.status != 200:
                 self.response_retryable = response.status == 429 or response.status >= 500
                 self.retry_after_seconds = read_retry_after(response.headers.get('retry-after'))
@@ -636,6 +644,48 @@ def _preserve_read_selection(observation, checkboxes, history):
     return {**observation, 'nodes': nodes}
 
 
+def _batch_selection(observation, ids):
+    """Recognize one visible filter table. All requested checkboxes must still
+    have exact row identities, and no other checkbox may contribute to the query.
+    """
+    boxes = _scoped_checkboxes(observation, set(ids))
+    if set(boxes.values()) != set(ids):
+        return None
+    nodes = observation['nodes']
+    for node in nodes:
+        if node.get('role') != 'checkbox':
+            continue
+        if node['ref'] in boxes:
+            if node.get('disabled') or type(node.get('checked')) is not bool:
+                return None
+        elif node.get('checked') is not False:
+            return None
+    tables = observation.get('table_layout', {}).get('tables', [])
+    if len(tables) != 1:
+        return None
+    table = tables[0]
+    column = next(i for i, name in enumerate(table['headers'][-1]) if name.strip().casefold() == 'tracking id')
+    occurrences = Counter(key for row in table['rows'] if column < len(row['cells'])
+                          for key in set(_FULL_ID.findall(row['cells'][column])))
+    return boxes if all(occurrences[key] == 1 for key in ids) else None
+
+
+def _batch_view(observation, boxes, command):
+    selected = {node['ref'] for node in observation['nodes']
+                if node['ref'] in boxes and node.get('checked') is True}
+    pending = len(selected) < len(boxes)
+    inside = {i for table in observation['table_layout']['tables']
+              for row in table['rows'] for i in row['control_indices']}
+    nodes = []
+    for i, node in enumerate(observation['nodes']):
+        if node['ref'] in selected:
+            node = {**node, 'selection_already_set': True}
+        elif pending and i not in inside and node.get('role') == 'button' and node['text'] == command:
+            node = {**node, 'selection_incomplete': True}
+        nodes.append(node)
+    return {**observation, 'nodes': nodes}
+
+
 class WebOperator:
     def __init__(self, page, runtime, *, emit=None, stage=None):
         self.page = page
@@ -645,10 +695,12 @@ class WebOperator:
         self.epoch = 0
         self.sequence = 0
         self.nodes = {}
+        self._observed_elements = None
         self.dialog = None
         self.dialog_ref = None
         self.last_action = {'status':'idle'}
         self.history = []
+        self.used_batch = False
         self._dialog_callback = self._on_dialog
         self._navigation_callback = self._on_navigation
 
@@ -658,9 +710,12 @@ class WebOperator:
             self._clear_nodes()
 
     def _clear_nodes(self):
-        for element, _, _ in self.nodes.values():
-            try:element.dispose()
-            except Exception:pass
+        if self._observed_elements is not None:
+            try:
+                self._observed_elements.dispose()
+            except PlaywrightError:
+                pass  # The document may have navigated away.
+            self._observed_elements = None
         self.nodes.clear()
 
     def _on_dialog(self, dialog):
@@ -680,17 +735,21 @@ class WebOperator:
         self._clear_nodes()
         if include_tables is None:
             include_tables = getattr(self.runtime, 'read_observation', 'flat') == 'table'
-        snapshot = self.page.evaluate(_OBSERVE_JS, include_tables)
-        # Retain exact public elements, never resolve a later selector by label.
-        handles = self.page.evaluate_handle('() => window.__quotaOperatorNodes')
-        properties = handles.get_properties()
-        self.nodes = {}
+        # Capture the description and original elements in the same JS turn.
+        # One array handle is sufficient even for hundreds of rows. Materialize
+        # only the element the model actually selected from this observation.
+        capture = self.page.evaluate_handle(
+            '(tables) => { const snapshot = (' + _OBSERVE_JS + ')(tables); '
+            'return {snapshot, elements: window.__quotaOperatorNodes.slice()}; }', include_tables)
+        try:
+            snapshot = capture.evaluate('(value) => value.snapshot')
+            self._observed_elements = capture.get_property('elements')
+        finally:
+            capture.dispose()
         for i, node in enumerate(snapshot['nodes']):
             node_ref = f'{ref}-n{i+1}'
             node['ref'] = node_ref
-            element = properties[str(i)].as_element()
-            self.nodes[node_ref] = (element, self.epoch, dict(node))
-        handles.dispose()
+            self.nodes[node_ref] = (i, self.epoch, dict(node))
         return {**snapshot,'observation_ref':ref,'document_epoch':self.epoch,'url':self.page.url,
                 'dialog':None,'action_state':self.last_action,'observed_at':time.time()}
 
@@ -721,9 +780,16 @@ class WebOperator:
             self.dialog = self.dialog_ref = None
             return {'status':'completed'}, {'type':dialog.type}
         value = self.nodes.get(args['ref'])
-        if value is None or value[1] != self.epoch or self.dialog is not None:
+        if value is None or value[1] != self.epoch or self.dialog is not None or self._observed_elements is None:
             raise WebOperatorError('AI_OPERATOR_STALE_REFERENCE')
-        element, _, node = value
+        original_index, _, node = value
+        handle = self._observed_elements.get_property(str(original_index))
+        try:
+            return self._act_on_element(handle.as_element(), node, args, observation, deadline, activate)
+        finally:
+            handle.dispose()
+
+    def _act_on_element(self, element, node, args, observation, deadline, activate):
         if not element or not element.is_visible() or not element.is_enabled():
             raise WebOperatorError('AI_OPERATOR_STALE_REFERENCE')
         # Any public text/row replacement invalidates this reference. This
@@ -775,13 +841,14 @@ class WebOperator:
             self.stage('正在等待页面加载完成', phase='operator_readiness')
             self.page.wait_for_timeout(min(100,int(_remaining(ready_deadline)*1000)))
 
-    def run(self, task, gate, *, path, deadline):
+    def run(self, task, gate, *, path, deadline, candidate_ids=()):
         self.page.on('dialog',self._dialog_callback)
         self.page.on('framenavigated',self._navigation_callback)
         self.history = []
         include_tables = task['kind'] == 'READ' and getattr(self.runtime, 'read_observation', 'flat') == 'table'
         offer_recovery = False
         reopened = False
+        batch_command = None
         try:
             with gate:
                 self.stage('正在准备费用页面' if task['kind']=='READ' else '正在准备 Key 管理页面')
@@ -815,13 +882,35 @@ class WebOperator:
                     self.stage('本地 4B 正在操作读取' if task['kind']=='READ' else '本地 4B 正在操作删除确认')
                     if offer_recovery and not reopened and self.page.url == BASE + '/usage' and not observation['dialog']:
                         observation['can_reopen_fee_page'] = True
+                    if step == 0 and candidate_ids and not gate.model_action_started:
+                        boxes = _batch_selection(observation, candidate_ids)
+                        commands = _page_commands(observation, disabled=True)
+                        if (boxes and len(commands) == 1 and not observation['dialog']
+                                and all(n.get('checked') is False for n in observation['nodes'] if n['ref'] in boxes)):
+                            batch_command = commands.pop()
+                            gate.batch_read = True
+                            dates = task['date_range']
+                            gate.expected_cost = cost_url(dates['start_date'], dates['end_date'], tracking_ids=candidate_ids)
+                            task = {**task, 'target_ids': list(candidate_ids)}
+                    if batch_command:
+                        boxes = _batch_selection(observation, task['target_ids'])
+                        if not boxes:
+                            raise WebOperatorError('AI_OPERATOR_SCOPE_REJECTED')
+                        if (any(n.get('checked') is True for n in observation['nodes'] if n['ref'] in boxes)
+                                and batch_command not in _page_commands(observation, disabled=False)):
+                            # The disabled command may belong to a different
+                            # form. Retry this page with individual controls.
+                            raise WebOperatorError('AI_OPERATOR_UNSUPPORTED')
                     model_view = _focus_inventory(observation, task)
                     if task['kind'] == 'DELETE' and not gate.inflight:
                         model_view['settled_list'] = observation['settled_list'] = _settled_actionable_list(model_view)
                     if task['kind'] == 'READ':
                         model_view = _mark_completed_date_fields(model_view, task['date_range'])
                         checkboxes = _scoped_checkboxes(model_view, task['target_ids'])
-                        model_view = _preserve_read_selection(model_view, checkboxes, self.history)
+                        if batch_command:
+                            model_view = _batch_view(model_view, checkboxes, batch_command)
+                        else:
+                            model_view = _preserve_read_selection(model_view, checkboxes, self.history)
                     action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
                     _remaining(deadline)
                     intent = action.get('arguments',{}).get('action',action.get('tool'))
@@ -889,7 +978,7 @@ class WebOperator:
             self.dialog = self.dialog_ref = None
             self._clear_nodes()
 
-    def read_cost(self,start_date,end_date,tracking_ids,*,deadline=None):
+    def read_cost(self,start_date,end_date,tracking_ids,*,deadline=None,candidate_ids=()):
         ids=normalize_cost_scope(tracking_ids)
         deadline=min(deadline or float('inf'),time.monotonic()+STAGE_SECONDS)
         url=cost_url(start_date,end_date,tracking_ids=ids)
@@ -899,6 +988,14 @@ class WebOperator:
                  'Use the page controls to choose the requested keys and dates, then apply or refresh. '
                  'Do not read other keys. Do not delete, create or rename anything.'}
         gate=OperatorRequestGate(self.page,expected_cost=url,deadline=deadline,emit=self.emit)
+        if candidate_ids:
+            candidates = normalize_cost_scope(candidate_ids)
+            if len(ids) != 1 or ids[0] not in candidates or len(candidates) > MAX_ADAPTIVE_KEYS:
+                raise WebOperatorError('AI_OPERATOR_SCOPE_REJECTED')
+            try:
+                return self.run(task,gate,path='/usage',deadline=deadline,candidate_ids=candidates)
+            finally:
+                self.used_batch = gate.batch_read
         return self.run(task,gate,path='/usage',deadline=deadline)
 
     def delete(self,prepared,permit,inventory,*,deadline=None):
@@ -916,13 +1013,17 @@ class AIConsoleCostReader:
     def __init__(self,context,*,page,runtime,emit=None,stage=None,deadline=None):
         self.context=context;self.page=page;self.runtime=runtime
         self.emit=emit;self.stage=stage;self.deadline=deadline
+        self._prepared_scope = frozenset()
+        self._prefer_single = False
 
-    def clear(self):pass  # no management credentials or cached costs are held
+    def clear(self):
+        self._prepared_scope = frozenset()
 
     def prepare(self,page,*,tracking_ids=None):
+        self.clear()
         if page is not self.page or page.context is not self.context:
             raise CostReadError('AI 操作会话不匹配，请重新登录。',reason_code='AUTH_REQUIRED')
-        normalize_cost_scope(tracking_ids, max_keys=MAX_INVENTORY_KEYS)
+        self._prepared_scope = frozenset(normalize_cost_scope(tracking_ids, max_keys=MAX_INVENTORY_KEYS))
 
     def read(self,start_date,end_date,*,tracking_ids=None):
         try:
@@ -930,3 +1031,23 @@ class AIConsoleCostReader:
                 start_date,end_date,tracking_ids,deadline=self.deadline)
         except (WebOperatorError, OperatorError) as exc:
             raise CostReadError(str(exc),reason_code=exc.reason_code,retryable=True) from None
+
+    def read_available(self, start_date, end_date, *, tracking_ids):
+        """Start with the queue head. Only widen before the first real action
+        if this page exposes all of the authorized rows as a common filter.
+        """
+        scope = normalize_cost_scope(tracking_ids, max_keys=MAX_ADAPTIVE_KEYS)
+        if not self._prepared_scope.issuperset(scope):
+            raise CostReadError('费用筛选范围尚未经当前会话核验。', reason_code='INVALID_KEY_SCOPE')
+        if self._prefer_single:
+            return self.read(start_date, end_date, tracking_ids=tracking_ids[:1])
+        operator = WebOperator(self.page, self.runtime, emit=self.emit, stage=self.stage)
+        try:
+            return operator.read_cost(start_date, end_date, tracking_ids[:1],
+                                      deadline=self.deadline, candidate_ids=tracking_ids)
+        except (WebOperatorError, OperatorError, CostReadError) as exc:
+            if operator.used_batch and (not isinstance(exc, CostReadError) or exc.reason_code == 'AI_OPERATOR_UNSUPPORTED'):
+                self._prefer_single = True
+            if isinstance(exc, CostReadError):
+                raise
+            raise CostReadError(str(exc), reason_code=exc.reason_code, retryable=True) from None

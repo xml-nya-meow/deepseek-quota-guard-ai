@@ -204,7 +204,7 @@ def _verify_batch(truth, case, verified):
                 last_verified_seconds=round(max(verified.values()) - first_cross, 3))
 
 
-def run_batch_acceptance(destination, size, *, assets=None, chromium=None, reverse=False):
+def run_batch_acceptance(destination, size, *, assets=None, chromium=None, reverse=False, seed=None):
     if size not in VARIANTS:
         raise ValueError('unsupported batch size')
     folder = Path(destination).absolute()
@@ -215,7 +215,7 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
     if chromium is None:
         base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
         chromium, = (base / 'browser-runtime').glob('chromium-*/chrome-win64/chrome.exe')
-    platform = BatchPlatform(variant=VARIANTS[size], cost='0.80', seed=uuid4().int)
+    platform = BatchPlatform(variant=VARIANTS[size], cost='0.80', seed=uuid4().int if seed is None else seed)
     case = _setup_case(platform, size, reverse)
     targets = case.targets
     store = DataStore(folder / 'ledger')

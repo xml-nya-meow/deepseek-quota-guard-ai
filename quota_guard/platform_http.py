@@ -24,6 +24,8 @@ COST_PATH = '/api/v0/usage/by_api_key/cost'
 KEY_LIST_URL = BASE + '/api/v0/users/get_api_keys'
 TZ = timezone(timedelta(hours=8))
 MAX_BODY_BYTES = 10_000_000
+# Bound each model-driven filter selection and its shared action/freshness budget.
+MAX_ADAPTIVE_KEYS = 3
 HTTP_TIMEOUT_MS = 20_000
 BOOTSTRAP_TIMEOUT_MS = 15_000
 

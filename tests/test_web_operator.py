@@ -422,6 +422,20 @@ class OperatorBrowserTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason_code,'AI_OPERATOR_STALE_REFERENCE')
         self.assertFalse(self.writes())
 
+    def test_replacing_an_observed_button_with_an_identical_clone_invalidates_it(self):
+        self.page.set_content('<main><button>Same</button></main>')
+        view = self.operator._observe()
+        action = {'tool': 'act_on_node', 'arguments': {'ref': view['nodes'][0]['ref'], 'action': 'click'}}
+        self.page.evaluate("""() => {
+            const old = document.querySelector('button'), next = old.cloneNode(true);
+            next.onclick = () => window.cloneClicked = true;
+            old.replaceWith(next);
+        }""")
+        with self.assertRaises(WebOperatorError) as rejected:
+            self.operator._action(action, view, time.monotonic() + 10)
+        self.assertEqual(rejected.exception.reason_code, 'AI_OPERATOR_STALE_REFERENCE')
+        self.assertFalse(self.page.evaluate('() => !!window.cloneClicked'))
+
     def test_input_feedback_reports_no_change_and_actual_readback(self):
         self.page.goto(BASE+'/usage');self.page.wait_for_selector('tbody tr')
         observation=self.operator._observe()

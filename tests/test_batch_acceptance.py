@@ -179,6 +179,7 @@ class BatchCliTests(unittest.TestCase):
 
     def test_reverse_only_valid_in_explicit_batch_mode_with_its_own_directory(self):
         for args in (['--batch-reverse'], ['--smoke', '--data-dir', 'x', '--batch-reverse'],
+                     ['--batch-seed', '0'], ['--smoke', '--data-dir', 'x', '--batch-seed', '17'],
                      ['--batch-operator-acceptance', '2', '--batch-reverse']):
             with self.subTest(args=args), patch('sys.argv', ['main', *args]), patch('sys.stderr'), \
                     patch('main.tk.Tk') as gui, self.assertRaises(SystemExit):
@@ -196,7 +197,16 @@ class BatchCliTests(unittest.TestCase):
                 with patch('sys.argv', args), patch('quota_guard.batch_acceptance.run_batch_acceptance',
                                                      return_value=outcome) as run:
                     self.assertEqual(main.main(), code)
-                run.assert_called_once_with(Path('operator-acceptance-check'), 2, reverse=reverse)
+                run.assert_called_once_with(Path('operator-acceptance-check'), 2, reverse=reverse, seed=None)
+
+    def test_cli_replays_the_full_size_fixture_seed(self):
+        seed = 17788434004554216469981327907677277188
+        args = ['main', '--batch-operator-acceptance', '100', '--data-dir', 'operator-acceptance-replay',
+                '--batch-seed', str(seed)]
+        with patch('sys.argv', args), patch('quota_guard.batch_acceptance.run_batch_acceptance',
+                                            return_value={'passed': True, 'real_requests': 0}) as run:
+            self.assertEqual(main.main(), 0)
+        run.assert_called_once_with(Path('operator-acceptance-replay'), 100, reverse=False, seed=seed)
 
 
 @unittest.skipUnless(os.name == 'nt', 'requires Windows browser Job ownership')

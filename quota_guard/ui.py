@@ -238,6 +238,7 @@ class App:
         self.collection_observed_wall = None
         self.collection_observed_monotonic = None
         self.collection_end_date = None
+        self.last_preparation_seconds = 0.0
         self.review_periods = {}
         self.review_unsubmitted = set()
         self.action_states = {}
@@ -830,6 +831,8 @@ class App:
         # merely because the UI resumed after sleep or a blocked event loop.
         self.collection_observed_wall = observed_wall
         self.collection_observed_monotonic = observed_monotonic
+        # Always let the first eligible target use a newly accepted read.
+        self.last_preparation_seconds = 0.0
         self.collection_source_id = source
         self.collection_has_fees = (application is not None
                                     and collection_is_fresh(observed_wall, observed_monotonic, end_date))
@@ -2556,6 +2559,17 @@ class App:
             return
         selected = self.candidate_queue.select(now=stamp)
         if selected is not None:
+            # Starting a second page operation just before the current evidence
+            # expires wastes its model calls. Use the previous preparation in
+            # this same round as a scheduling estimate. The permit still makes
+            # its own freshness check immediately before the actual write.
+            evidence_age = max(stamp - self.collection_observed_monotonic,
+                               time.time() - self.collection_observed_wall)
+            remaining = COLLECTION_MAX_AGE_SECONDS - evidence_age
+            if self.last_preparation_seconds and remaining <= self.last_preparation_seconds:
+                self.status_var.set('按上一枚 Key 的网页准备用时，正在先刷新费用，再继续处理队列。')
+                self.collect()
+                return
             self._diagnostic('candidate_selected', count=queue_state['count'])
             self._execute_revoke(selected)
 
@@ -2743,6 +2757,7 @@ class App:
         audit_recorded = False
         authorization_marked = False
         denied_before_send_for_refresh = False
+        preparation_started = time.monotonic()
 
         def context_valid(*, require_current_fees=True):
             return (not self.closing and active() and operation_store is self.store
@@ -2792,6 +2807,8 @@ class App:
             if not context_valid():
                 permit.decide(False)
                 return
+            if not single:
+                self.last_preparation_seconds = time.monotonic() - preparation_started
             permit.decide(True)
 
         def finish_expired_attempt():

@@ -199,12 +199,37 @@ class OperatorRuntimeTests(unittest.TestCase):
         self.assertEqual(result, action)
         completion = next(payload for path, payload, _ in requests if path == '/completion')
         self.assertEqual(completion['json_schema'], compile_action_schema(observation()))
-        self.assertFalse(completion['cache_prompt']);self.assertEqual(completion['id_slot'], 0)
+        self.assertTrue(completion['cache_prompt'])
+        self.assertEqual(completion['id_slot'], 0)
         serialized = json.dumps(events)
         for value in ('SYN-X', 'private prompt', 'obs-1-n1', 'Alpha'):
             self.assertNotIn(value, serialized)
         self.assertEqual(model.decisions, 1)
         model.close()
+
+    def test_reused_model_slot_validates_each_new_target_and_observation(self):
+        original = observation()
+        action = {'tool': 'act_on_node', 'arguments': {'ref': 'obs-1-n1', 'action': 'click'}}
+        model, requests = self.ready_model(response_for(action))
+        self.addCleanup(model.close)
+        self.assertEqual(model.decide(task(), original, [], deadline=time.monotonic() + 2), action)
+
+        updated = observation()
+        updated['observation_ref'] = 'obs-2'
+        for node in updated['nodes']:
+            node['ref'] = node['ref'].replace('obs-1', 'obs-2')
+        new_task = {**task(), 'target_id': 'OTHER-ID'}
+        with self.assertRaises(runtime.OperatorError) as rejected:
+            model.decide(new_task, updated, [], deadline=time.monotonic() + 2)
+        self.assertEqual(rejected.exception.reason_code, 'AI_OUTPUT_INVALID')
+        self.assertEqual(model.decisions, 1)
+
+        messages = [payload['messages'] for path, payload, _ in requests if path == '/apply-template']
+        self.assertEqual(messages, [runtime.build_messages(task(), original, []),
+                                    runtime.build_messages(new_task, updated, [])])
+        completions = [payload for path, payload, _ in requests if path == '/completion']
+        self.assertEqual([p['json_schema'] for p in completions],
+                         [compile_action_schema(original), compile_action_schema(updated)])
 
     def test_invalid_host_tool_stale_reference_and_extra_fields_are_not_dispatched(self):
         for action in [

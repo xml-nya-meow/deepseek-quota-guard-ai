@@ -33,10 +33,12 @@ MODEL_NAME = 'Qwen3-4B-Instruct-2507 Q4_K_M'
 MODEL_SHA256 = '2fde00ce69dd4899c70d020845e2638353015bba0fdf161b3eb965f2bca4464e'
 TEMPLATE_SHA256 = '0ab115e84509e86db2bb05a63edf63778ae7fe624972cdfa982b1e59053d6710'
 ASSET_LOCK_HASH = 'f993de2b3e39e0639a3709adfbc54ca7ec66177edc83b6cad0c08f8ef527dd74'
-CONFIG = {'threads': 4, 'context': 8192, 'max_output_tokens': 256,
+_logical_cpus = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+CONFIG = {'threads': 4, 'threads_batch': 8 if _logical_cpus >= 16 else 4,
+          'context': 8192, 'max_output_tokens': 256,
           'temperature': 0.7, 'top_p': 0.8, 'top_k': 20, 'min_p': 0,
           'generation_seed': 17, 'step_timeout_seconds': 60,
-          'startup_timeout_seconds': 120, 'cache_prompt': False}
+          'startup_timeout_seconds': 120, 'cache_prompt': True}
 
 SYSTEM = '''You operate the currently prepared website page. Choose exactly ONE next browser action.
 Return ONLY one JSON object {"tool":...,"arguments":...}, using the allowed schema.
@@ -432,8 +434,9 @@ class OperatorRuntime:
                 self.origin = f'http://127.0.0.1:{port}'
                 args = [str(self.assets['engine_path']), '--model', str(self.assets['model_path']),
                         '--host', '127.0.0.1', '--port', str(port), '--offline', '--no-webui',
-                        '--parallel', '1', '--threads', '4', '--threads-batch', '4', '--ctx-size', '8192',
-                        '--n-gpu-layers', '0', '--cache-ram', '0', '--no-cache-prompt', '--no-context-shift',
+                        '--parallel', '1', '--threads', str(CONFIG['threads']),
+                        '--threads-batch', str(CONFIG['threads_batch']), '--ctx-size', '8192',
+                        '--n-gpu-layers', '0', '--cache-ram', '0', '--cache-prompt', '--no-context-shift',
                         '--api-key', self._token, '--jinja', '--chat-template-file', str(self.assets['chat_template_path'])]
                 self._server = _WindowsServer()
                 self._server.start(args, self.assets['engine_path'].parent, isolated_env(self._temporary.name))
@@ -482,10 +485,12 @@ class OperatorRuntime:
             metrics['prompt_tokens'] = len(tokens)
             if len(tokens) + CONFIG['max_output_tokens'] + 16 > CONFIG['context']:
                 raise OperatorError('AI_CONTEXT_EXCEEDED')
+            # Slot 0 reuses the KV state of its matching input prefix. Every
+            # decision still sends the full current prompt and action grammar.
             payload = {'prompt': prompt, 'n_predict': CONFIG['max_output_tokens'],
                        'temperature': CONFIG['temperature'], 'top_p': CONFIG['top_p'], 'top_k': CONFIG['top_k'],
                        'min_p': 0, 'seed': CONFIG['generation_seed'], 'json_schema': schema,
-                       'cache_prompt': False, 'stream': False, 'id_slot': 0}
+                       'cache_prompt': CONFIG['cache_prompt'], 'stream': False, 'id_slot': 0}
             response = self._request('/completion', payload, _remaining(step_deadline))
             _remaining(step_deadline)
             if self.closed:

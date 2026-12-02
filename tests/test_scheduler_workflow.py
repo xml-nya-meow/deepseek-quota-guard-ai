@@ -243,6 +243,30 @@ class SchedulerWorkflowTests(unittest.TestCase):
         self.platform.finish(self.platform.revoke_futures[-1])
         self.drive(lambda: not self.app.busy)
 
+    def test_refreshes_before_opening_another_slow_confirmation_near_expiry(self):
+        one, two = 'sg-target-000', 'sg-target-001'
+        self.setup_platform([Person('synthetic-a', Decimal(1)), Person('synthetic-b', Decimal(1))],
+                            totals={one: Decimal(2), two: Decimal(2)}, auto_complete=False)
+        first = self.start_and_wait_for_grant()
+        self.assertGreater(self.app.last_preparation_seconds, 0)
+        # 30s left, but the preceding target needed 40s to reach its permit.
+        self.app.collection_observed_wall -= 270
+        self.app.collection_observed_monotonic -= 270
+        self.app.last_preparation_seconds = 40.0
+        self.assertTrue(self.app._collection_is_current())
+        self.platform.auto_collect = False
+        self.platform.finish(first)
+        self.drive(lambda: len(self.platform.collection_futures) == 2)
+        self.assertEqual([name for name, _ in self.platform.calls], ['collect', 'revoke', 'collect'])
+        self.assertIsNone(self.store.latest_action_record(two))
+        refresh, args = self.platform.collection_futures[-1]
+        refresh.set_result(self.platform.result(args))
+        self.drive(lambda: len(self.platform.revoke_futures) == 2
+                   and self.platform.revoke_futures[-1].args['permit'].allowed)
+        self.platform.finish(self.platform.revoke_futures[-1])
+        self.drive(lambda: not self.app.busy)
+        self.assertEqual(self.platform.submitted, [one, two])
+
     def test_stop_after_grant_keeps_late_success_but_does_not_start_next_target(self):
         self.setup_platform([Person('synthetic-a', Decimal(0)), Person('synthetic-b', Decimal(0))],
                             auto_complete=False)

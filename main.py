@@ -32,6 +32,8 @@ def main():
     parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--batch-reverse', action='store_true',
                         help='Swap the matched below-budget controls and crossing targets in a batch acceptance run')
+    parser.add_argument('--batch-seed', type=int,
+                        help='Replay the fixture_seed from an offline batch acceptance result')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--demo', action='store_true', help='Open the full desktop app with a temporary local example account')
     modes.add_argument('--smoke', action='store_true', help='Open then close UI using isolated local test data')
@@ -45,8 +47,8 @@ def main():
     modes.add_argument('--unattended-acceptance', action='store_true', help='Run a 24-hour loopback desktop/4B soak in a NEW offline-acceptance-* directory')
     modes.add_argument('--unattended-smoke', action='store_true', help='Run the short loopback desktop/4B fault scenarios in a NEW offline-acceptance-* directory')
     args = parser.parse_args()
-    if args.batch_reverse and args.batch_operator_acceptance is None:
-        parser.error('--batch-reverse requires --batch-operator-acceptance SIZE.')
+    if (args.batch_reverse or args.batch_seed is not None) and args.batch_operator_acceptance is None:
+        parser.error('Batch options require --batch-operator-acceptance SIZE.')
     if args.unattended_acceptance or args.unattended_smoke:
         if args.data_dir is None:
             parser.error('The unattended check requires a new explicit --data-dir.')
@@ -62,7 +64,8 @@ def main():
             parser.error('Batch acceptance requires a new --data-dir.')
         from quota_guard.batch_acceptance import run_batch_acceptance
         try:
-            result = run_batch_acceptance(args.data_dir, args.batch_operator_acceptance, reverse=args.batch_reverse)
+            result = run_batch_acceptance(args.data_dir, args.batch_operator_acceptance,
+                                          reverse=args.batch_reverse, seed=args.batch_seed)
         except Exception:
             return 1
         return 0 if (result.get('passed') is True and type(result.get('real_requests')) is int
