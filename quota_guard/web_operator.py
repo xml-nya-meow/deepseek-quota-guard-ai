@@ -419,7 +419,12 @@ _OBSERVE_JS = r"""(includeTables = false) => {
    const checkbox = tag==='input' && type==='checkbox';
    const checked = checkbox ? (el.indeterminate ? 'mixed' : el.checked) : el.getAttribute('aria-checked');
    const expanded = el.getAttribute('aria-expanded'), popup = el.getAttribute('aria-haspopup');
+   // Only record the comparison, never the href, its query or its fragment.
+   const reload = tag==='a' && el.closest('nav,[role=navigation]') && !el.closest('form,table,dialog,[role=dialog]') &&
+     !el.hasAttribute('download') && el.href===location.href && !el.hash &&
+     (el.target || document.querySelector('base[target]')?.target || '_self').toLowerCase()==='_self';
    nodes.push({tag,role:el.getAttribute('role')||(checkbox?'checkbox':tag==='a'?'link':tag==='select'?'combobox':tag==='input'?'textbox':'button'),
+     ...(reload ? {reloads_current_page:true} : {}),
      ...(checked===null ? {} : {checked:checked==='true' ? true : checked==='false' ? false : checked}),
      ...(['true','false'].includes(expanded) ? {expanded:expanded==='true'} : {}),
      ...(['menu','listbox','tree','grid','dialog','true'].includes(popup) ? {has_popup:popup} : {}),
@@ -682,6 +687,8 @@ def _batch_view(observation, boxes, command):
             node = {**node, 'selection_already_set': True}
         elif pending and i not in inside and node.get('role') == 'button' and node['text'] == command:
             node = {**node, 'selection_incomplete': True}
+        elif selected and node.get('role') == 'link' and node['ref'] in observation.get('reload_links', ()):
+            node = {**node, 'would_reset_selection': True}
         nodes.append(node)
     return {**observation, 'nodes': nodes}
 
@@ -746,10 +753,15 @@ class WebOperator:
             self._observed_elements = capture.get_property('elements')
         finally:
             capture.dispose()
+        reload_links = []
         for i, node in enumerate(snapshot['nodes']):
             node_ref = f'{ref}-n{i+1}'
             node['ref'] = node_ref
             self.nodes[node_ref] = (i, self.epoch, dict(node))
+            if node.pop('reloads_current_page', False):
+                reload_links.append(node_ref)
+        if reload_links:
+            snapshot['reload_links'] = reload_links
         return {**snapshot,'observation_ref':ref,'document_epoch':self.epoch,'url':self.page.url,
                 'dialog':None,'action_state':self.last_action,'observed_at':time.time()}
 

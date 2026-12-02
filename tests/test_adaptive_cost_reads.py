@@ -1,14 +1,16 @@
 """Exact-scope batch selection, HTTP receipts and rotating read queues."""
 from decimal import Decimal
+import json
 import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from quota_guard.cost_parser import parse_cost_response
+from quota_guard.batch_acceptance import _setup_case
 from quota_guard.lifetime_costs import creation_periods, read_lifetime_round, read_scoped_period_round
 from quota_guard.operator_contract import validate_action
-from quota_guard.operator_fixture import COST, HTML
+from quota_guard.operator_fixture import COST, HTML, ORIGIN
 from quota_guard.platform_http import CostReadError
 from quota_guard.web_operator import AIConsoleCostReader
 import test_lifetime_collection as examples
@@ -88,6 +90,89 @@ class AdaptiveBrowserTests(unittest.TestCase):
             self.read()
         self.assertEqual(self.queries(), [[self.keys[1]], [self.keys[0]]])
         self.assertEqual([len(s) for s in self.model.scopes], [2, 1, 1])
+
+    def test_same_page_navigation_cannot_loop_after_two_selections_in_the_33_row_layout(self):
+        self.platform.variant = 'heldout_review'
+        case = _setup_case(self.platform, 30, False)
+        self.keys = sorted(case.names)[6:9]
+        self.reader.prepare(self.page, tracking_ids=self.keys)
+        renamed = HTML.replace('href="/usage">Usage', 'href="/usage">Account overview').replace('</nav>',
+            '<a href="/usage?range=private-url-value">Date settings</a><a href="#dates">Dates</a></nav>')
+        chosen = []
+        views = []
+        def decide(task, view, history, *, deadline):
+            views.append(view)
+            nodes = view['nodes']
+            by_text = {n['text']: n for n in nodes}
+            boxes = [n for n in nodes if n['role'] == 'checkbox']
+            reload = by_text['Account overview']
+            checked = sum(n['checked'] is True for n in boxes)
+            can_click = lambda n: validate_action('act_on_node', {'action':'click', 'ref':n['ref']}, view)[0]
+            self.assertEqual(can_click(reload), checked == 0)
+            self.assertTrue(validate_action('act_on_node', {'action':'scroll', 'ref':reload['ref']}, view)[0])
+            self.assertTrue(can_click(by_text['Date settings']) and can_click(by_text['Dates']))
+            self.assertNotIn('private-url-value', json.dumps(view))
+            # Replay the observed preference: after two checked rows, take the
+            # current-page link if the model grammar permits it.
+            if checked == 2 and can_click(reload):
+                node = reload
+            elif checked < 3:
+                node = next(by_text['Select Cedar ' + label] for label in ('027', '016', '009')
+                            if not by_text['Select Cedar ' + label]['checked'])
+            else:
+                node = by_text['Apply selected filters']
+            chosen.append(node['text'])
+            return {'tool':'act_on_node', 'arguments':{'action':'click', 'ref':node['ref']}}
+        with patch('quota_guard.operator_fixture.HTML', renamed):
+            self.page.goto(ORIGIN + '/usage')
+            for label in ('027', '016'):
+                self.page.get_by_role('checkbox', name='Select Cedar ' + label).check()
+            self.assertEqual(self.page.locator('input:checked').count(), 2)
+            self.page.get_by_role('link', name='Account overview').click()
+            self.page.get_by_role('checkbox', name='Select Cedar 027').wait_for()
+            self.assertEqual(self.page.locator('input:checked').count(), 0)
+            self.assertFalse(self.queries())
+            with patch.object(self.model, 'decide', side_effect=decide):
+                url, payload = self.read()
+        self.assertEqual(chosen, ['Select Cedar 027', 'Select Cedar 016', 'Select Cedar 009', 'Apply selected filters'])
+        self.assertEqual(len(views), 4)
+        self.assertEqual(self.queries(), [sorted(self.keys)])
+        self.assertEqual(parse_cost_response(payload, url, self.platform.today, self.platform.today,
+                                             tracking_ids=self.keys), dict.fromkeys(self.keys, Decimal('0.80')))
+
+    def test_selected_batch_keeps_one_explicit_recovery_and_rejects_an_unavailable_navigation_click(self):
+        normal = self.model.decide
+        decisions = []
+        def recover(task, view, history, *, deadline):
+            decisions.append(view)
+            if len(decisions) == 2:
+                return {'tool':'report_blocker', 'arguments':{'reason':'stale view'}}
+            if len(decisions) == 3:
+                self.assertTrue(validate_action('reopen_fee_page', {}, view)[0])
+                return {'tool':'reopen_fee_page', 'arguments':{}}
+            if len(decisions) >= 4:
+                self.assertFalse(validate_action('reopen_fee_page', {}, view)[0])
+            return normal(task, view, history, deadline=deadline)
+        with patch.object(self.model, 'decide', side_effect=recover):
+            self.read()
+        self.assertEqual(self.queries(), [sorted(self.keys)])
+        self.assertEqual(len(decisions), 6)
+
+        def force_reload(task, view, history, *, deadline):
+            if history:
+                link = next(n for n in view['nodes'] if n.get('would_reset_selection'))
+                return {'tool':'act_on_node', 'arguments':{'action':'click', 'ref':link['ref']}}
+            return normal(task, view, history, deadline=deadline)
+        with patch.object(self.model, 'decide', side_effect=force_reload):
+            with self.assertRaises(CostReadError) as error:
+                self.read()
+        self.assertEqual(error.exception.reason_code, 'AI_OPERATOR_UNSUPPORTED')
+        self.assertEqual(self.queries(), [sorted(self.keys)])
+        self.read()
+        self.assertEqual(self.queries(), [sorted(self.keys), self.keys[:1]])
+        final_view = self.model.views[-1]
+        link = next(n for n in final_view['nodes'] if n['text'] == 'Usage')
+        self.assertTrue(validate_action('act_on_node', {'action':'click', 'ref':link['ref']}, final_view)[0])
 
     def test_unprepared_key_initially_enabled_command_and_direct_page_stay_narrow(self):
         self.reader.prepare(self.page, tracking_ids=self.keys[:1])
