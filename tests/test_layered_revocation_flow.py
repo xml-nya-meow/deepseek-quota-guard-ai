@@ -31,7 +31,9 @@ class LayeredRevocationFlowTests(unittest.TestCase):
         self.assertGreater(deadline, time.monotonic())
         self.assertEqual(inventory, {key['tracking_id'] for key in self.expected})
         self.assertFalse(permit.ready.is_set())
-        permit.set_prepared_inventory(prepared.tracking_id, inventory)
+        request = Mock()
+        request.header_value.return_value = self.observed_headers['authorization']
+        permit.prepare_browser_request(request, prepared.tracking_id, inventory)
         permit.ready.set()
         if not permit.decided.wait(0) or not permit.allowed:
             raise WebOperatorError('AI_OPERATOR_WRITE_REJECTED')
@@ -51,7 +53,33 @@ class LayeredRevocationFlowTests(unittest.TestCase):
         self.manager.prepare = Mock()
         return service
 
+    def use_unique_target_name(self):
+        # Keep the original IDs, row count, order, types and masks. Only the
+        # selected target's name changes in both the HTTP and DOM observations.
+        rows = self.fixture['list_response']['data']['biz_data']['api_keys']
+        rows[0]['name'] = self.expected[0]['name'] = 'Unique fixture target'
+        self.replace_list()
+
+    def test_duplicate_target_name_refuses_inspection_automatic_and_force_with_exact_uuid(self):
+        self.assertEqual(self.expected[0]['name'], self.expected[1]['name'])
+        self.assertNotEqual(self.expected[0]['tracking_id'], self.expected[1]['tracking_id'])
+        service = self.service()
+        with patch('quota_guard.platform_keys.ConsoleKeyManager', return_value=self.manager):
+            with self.assertRaises(KeyInspectionError) as inspection:
+                service._inspect_revoke(**self.expected[0])
+            self.assertEqual(inspection.exception.reason_code, 'KEY_TARGET_NAME_AMBIGUOUS')
+            for purpose in ('automatic', 'forced'):
+                with self.subTest(purpose=purpose):
+                    permit = DeletePermit(purpose=purpose)
+                    with self.assertRaises(RevocationNotSubmitted) as caught:
+                        service._revoke(**self.expected[0], permit=permit)
+                    self.assertEqual(caught.exception.reason_code, 'KEY_TARGET_NAME_AMBIGUOUS')
+                    self.assertFalse(permit.ready.is_set())
+        self.browser_posts.assert_not_called()
+        self.operator.delete.assert_not_called()
+
     def test_readonly_preparation_passes_mixed_identity_without_post_or_permit(self):
+        self.use_unique_target_name()
         rows = self.fixture['list_response']['data']['biz_data']['api_keys']
         rows[1].update(key_type='CASE06', sensitive_id='', created_at=None)
         self.replace_list()
@@ -68,6 +96,7 @@ class LayeredRevocationFlowTests(unittest.TestCase):
         service._get_operator_runtime.assert_not_called()
 
     def test_unknown_selected_item_is_not_submitted_even_with_granted_permit(self):
+        self.use_unique_target_name()
         rows = self.fixture['list_response']['data']['biz_data']['api_keys']
         rows[0]['key_type'] = 'CASE06'
         self.replace_list()
@@ -83,6 +112,7 @@ class LayeredRevocationFlowTests(unittest.TestCase):
         service._revoke_dom_legacy.assert_not_called()
 
     def test_actual_parser_post_followup_accepts_identity_of_unknown_empty_survivor(self):
+        self.use_unique_target_name()
         service = self.service()
         def posted(prepared):
             self.assertEqual(prepared.tracking_id, self.expected[0]['tracking_id'])
@@ -101,10 +131,11 @@ class LayeredRevocationFlowTests(unittest.TestCase):
         self.browser_posts.assert_called_once()
         self.operator.delete.assert_called_once()
         self.assertIs(self.operator.delete.call_args.args[1], permit)
-        self.assertEqual(self.api.get.call_count, 2)
+        self.assertEqual(self.api.get.call_count, 3)
         service._revoke_dom_legacy.assert_not_called()
 
     def test_post_submit_identity_difference_remains_unknown_not_not_submitted(self):
+        self.use_unique_target_name()
         service = self.service()
         def posted(prepared):
             rows = self.fixture['list_response']['data']['biz_data']['api_keys']
@@ -164,7 +195,7 @@ class LayeredRevocationFlowTests(unittest.TestCase):
         self.assertEqual(service.known_keys, survivor_ids)
         self.browser_posts.assert_called_once()
         self.operator.delete.assert_called_once()
-        self.assertEqual(self.api.get.call_count, 2)
+        self.assertEqual(self.api.get.call_count, 3)
         service._revoke_dom_legacy.assert_not_called()
 
     def test_app_managed_key_refuses_inspection_and_action_even_with_complete_delete_fields(self):
