@@ -28,6 +28,7 @@ class _Candidate:
     row: dict
     first_confirmed: float
     rate: Decimal | None
+    batch_rank: int
 
 
 class CandidateQueue:
@@ -88,7 +89,7 @@ class CandidateQueue:
             raise SchedulerError("候选速率必须是已核验的非负 Decimal，或明确未知。")
         return rate
 
-    def sync(self, rows, *, scope, now=None, rates=None):
+    def sync(self, rows, *, scope, now=None, rates=None, ranks=None):
         """Atomically replace current candidates, preserving continuous age.
 
         One clock read defines the entire batch. Identical duplicate IDs merge;
@@ -118,13 +119,18 @@ class CandidateQueue:
         if set(rates) - observations.keys():
             raise SchedulerError("速率包含本批候选之外的目标，未更新队列。")
         normalized_rates = {identity: self._rate(rates.get(identity)) for identity in observations}
+        if ranks is None:
+            ranks = dict.fromkeys(observations, 0)
+        elif not isinstance(ranks, dict) or ranks.keys() != observations.keys() or any(
+                type(rank) is not int or rank <= 0 for rank in ranks.values()):
+            raise SchedulerError("候选确认批次与本次可用目标不一致。")
         previous = self._entries if scope == self._scope else {}
         updated = {}
         for identity, row in observations.items():
             old = previous.get(identity)
             first = (old.first_confirmed if old is not None and old.row["name"] == row["name"]
                      else stamp)
-            updated[identity] = _Candidate(row, first, normalized_rates[identity])
+            updated[identity] = _Candidate(row, first, normalized_rates[identity], ranks[identity])
         if self._scope != scope:
             self._not_submitted.clear()
         self._scope, self._entries, self._last_now = scope, updated, stamp
@@ -140,8 +146,8 @@ class CandidateQueue:
         rate_key = (0 if positive else 1, candidate.rate.copy_negate() if positive else Decimal(0))
         attempts = self._not_submitted.get(identity, 0)
         if now - candidate.first_confirmed >= self.age_seconds:
-            return (attempts, 0, candidate.first_confirmed, *rate_key, identity)
-        return (attempts, 1, *rate_key, candidate.first_confirmed, identity)
+            return (attempts, candidate.batch_rank, 0, candidate.first_confirmed, *rate_key, identity)
+        return (attempts, candidate.batch_rank, 1, *rate_key, candidate.first_confirmed, identity)
 
     def select(self, *, now=None):
         """Return a copy of the current next row; selection does not dequeue it."""

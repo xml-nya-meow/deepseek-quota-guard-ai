@@ -132,6 +132,21 @@ def _offline_worker(connection, *, config):
             return result
 
     class OfflineBrowserService(service_module.BrowserService):
+        reuse_inventory_receipts = config.get('reuse_inventory_receipts', True)
+
+        def _log(self, event, **fields):
+            if config.get('compact_trace') and event in {'verified_inventory_reused', 'key_auto_retained'}:
+                trace({'kind': event, 'at': time.monotonic()})
+            if config.get('compact_trace') and event == 'operator_layout_action':
+                trace({'kind': 'layout_action', 'phase': fields['phase'], 'at': time.monotonic()})
+            if event == 'browser_action_finished' and fields.get('success') is False:
+                import traceback
+                trace({'kind': 'offline_action_failed', 'action': fields.get('action'),
+                       'error_type': fields.get('error_type'),
+                       'stack': [(frame.f_code.co_name, line)
+                                 for frame, line in traceback.walk_tb(sys.exc_info()[2])]})
+            return super()._log(event, **fields)
+
         def _ensure_browser(self):
             if self.context and self.browser and self.page and self.browser.is_connected() and not self.page.is_closed():return
             try:

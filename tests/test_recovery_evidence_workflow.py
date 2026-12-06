@@ -13,9 +13,11 @@ import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from quota_guard.browser_service import BrowserService, key_fingerprint
 from quota_guard.core import DataStore, GuardError, Person, TZ
+from quota_guard.responsibility_registry import RegistryError, account_scope_for
 from isolated_app import App
 
 
@@ -26,9 +28,10 @@ NAME = '合成恢复目标'
 
 class ControlledRecoveryBrowser:
     """Fake preparation/transport; reconciliation runs the actual read-only method."""
-    def __init__(self, collection=None, inventory=None):
+    def __init__(self, collection=None, inventory=None, http_inventory=None):
         self.collection = collection
         self.inventory = [] if inventory is None else inventory
+        self.http_inventory = self.inventory if http_inventory is None else http_inventory
         self.calls = []
         self.revoke_future = None
         self.permit = None
@@ -46,7 +49,7 @@ class ControlledRecoveryBrowser:
             fake = SimpleNamespace(_keys=lambda: self.inventory, known_keys=set(), anchor=None)
             try:
                 result = BrowserService._verify_revoke(fake, kwargs['name'], kwargs['tracking_id'],
-                    kwargs['known_keys'], http_keys=self.inventory)
+                    kwargs['known_keys'], http_keys=self.http_inventory if kwargs.get('require_http') else None)
                 future.set_result(result)
             except Exception as exc:
                 future.set_exception(exc)
@@ -158,6 +161,7 @@ class RecoveryEvidenceWorkflowTests(unittest.TestCase):
         self.until(lambda: not self.app.busy)
         self.assertEqual([action for action, _ in browser.calls], ['verify_revoke'])
         self.assertEqual(browser.calls[0][1]['known_keys'], {TARGET, CONTROL})
+        self.assertIs(browser.calls[0][1]['require_http'], True)
         latest = self.store.latest_action_record(TARGET)
         self.assertEqual(latest['operation_id'], original['operation_id'])
         self.assertEqual(latest['status'], 'absent_verified')
@@ -185,6 +189,28 @@ class RecoveryEvidenceWorkflowTests(unittest.TestCase):
         self.assertTrue(browser.permit.allowed)
         self.finish_unknown(browser)
         self.restart_and_verify()
+
+    def test_false_dom_absence_after_restart_keeps_same_account_second_target_from_sending(self):
+        self.keys[1]['name'] = 'Second normal'
+        browser = self.start_pending()
+        browser.prepared()
+        self.until(browser.permit.decided.is_set)
+        self.finish_unknown(browser)
+        original = self.store.unresolved_actions()[0]['operation_id']
+        self.close_app()
+        self.store = DataStore(self.folder)
+        self.open_app()
+        browser = ControlledRecoveryBrowser(inventory=self.keys[1:], http_inventory=self.keys)
+        self.app.browser = browser
+        self.app.tree.selection_set('0')
+        self.app.verify_revoke()
+        self.until(lambda: not self.app.busy)
+        self.assertEqual(self.store.latest_action_record(TARGET)['status'], 'observation_failed')
+        self.assertEqual(self.store.unresolved_actions()[0]['operation_id'], original)
+        with self.assertRaises(RegistryError):
+            self.app.responsibility_gate.claim(self.store, uuid4().hex, CONTROL,
+                account_scope=account_scope_for(self.store.load().account_id))
+        self.assertEqual([action for action, _ in browser.calls], ['verify_revoke'])
 
     def test_missing_prepared_inventory_never_grants_or_invents_recovery_evidence(self):
         browser = self.start_pending()

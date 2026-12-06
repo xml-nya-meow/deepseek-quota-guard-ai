@@ -20,6 +20,7 @@ from .core import DataStore, Person, TZ
 from .operator_acceptance import _Driver, _check, _write
 from .operator_fixture import EDIT, OfflinePlatform, synthetic_mask
 from .operator_runtime import assets_directory
+from .platform_http import MAX_ADAPTIVE_KEYS
 from .responsibility_gate import ResponsibilityGate, action_history
 
 
@@ -28,7 +29,33 @@ HIGH_COST = '1.05'
 
 
 class BatchPlatform(OfflinePlatform):
+    reorder_after_write = False
+    delay_first = False
+    delayed_target = None
+    delay_released = False
+
+    def apply_deletion(self, target):
+        if self.delay_first and self.delayed_target is None:
+            self.delayed_target = target
+            self.event('response_lost_before_application', target_id=target['tracking_id'])
+            return False
+        return super().apply_deletion(target)
+
+    def release_delayed(self):
+        with self.lock:
+            super().apply_deletion(self.delayed_target)
+            self.delay_released = True
+
+    def event(self, kind, **fields):
+        super().event(kind, **fields)
+        if kind == 'delete_applied' and self.reorder_after_write:
+            self.keys.reverse()
+            super().event('rows_reordered', ids=[row['tracking_id'] for row in self.keys])
+
     def handle(self, method, path, body=b'', source='browser'):
+        if method == 'POST' and self.delay_first and self.delayed_target is not None:
+            key = self.delayed_target['tracking_id']
+            self.event('post_after_lost_response', original_status=self.ledger.latest_action(key))
         if path.partition('?')[0] in ('/isolated-probe-page', '/unrouted-http-probe', '/unrouted-ws-probe'):
             self.event('isolation_probe_reached_backend', path=path.partition('?')[0])
             return 403, 'application/json', b'{}'
@@ -45,6 +72,10 @@ def _trace_evidence(path, events):
                 event = json.loads(line)
                 if event['kind'] == 'model_action':
                     phases[event['phase']] += 1
+                elif event['kind'] == 'layout_action':
+                    phases['layout_' + event['phase']] += 1
+                elif event['kind'] in {'verified_inventory_reused', 'key_auto_retained'}:
+                    phases[event['kind']] += 1
                 elif event['kind'] == 'permit_consumed':
                     phases['permits'] += 1
                 elif event['kind'] == 'loopback_isolation_checked':
@@ -86,10 +117,14 @@ class BatchCase:
         return [key for wave in self.waves for key in wave]
 
 
-def _setup_case(platform, size, reverse):
-    rng = random.Random(8021 + size)
+def _setup_case(platform, size, reverse, *, all_targets=False, shuffle_seed=None):
+    rng = random.Random(8021 + size if shuffle_seed is None else shuffle_seed)
     original = next(row for row in platform.keys if row['tracking_id'] == platform.target_id)
-    if size == 2:
+    if all_targets:
+        labels = [f'Cedar {index:03}' for index in range(size)]
+        pair_indices = []
+        platform.keys = [original]
+    elif size == 2:
         labels = ['Cedar 010', 'Cedar 01O', 'Cedar 101', 'Cedar 1O1']
         pair_indices = [(0, 1), (2, 3)]
     else:
@@ -138,17 +173,25 @@ def _low_reads_since(events, expected, since):
             for key, amount in event['amounts'].items() if expected.get(key) == amount}
 
 
-def _verify_batch(truth, case, verified):
-    targets = set(case.targets)
+def _verify_batch(truth, case, verified, *, retained=None, observation_interval=2):
+    crossed_targets = set(case.targets)
+    targets = crossed_targets.copy()
+    if retained is not None:
+        _check(retained in targets and len(truth['keys']) == 1 and
+               truth['keys'][0]['tracking_id'] == retained and truth['keys'][0]['key_type'] == 'NORMAL',
+               'last ordinary key not retained')
+        targets.remove(retained)
     events = truth['events']
     posted = [event for event in events if event['kind'] == 'post_arrival']
     writes = [event for event in events if event['kind'] == 'write_received']
     applied = [event['target_id'] for event in events if event['kind'] == 'delete_applied']
     _check(len(posted) == len(targets) and all(event['source'] == 'browser' and event['path'] == EDIT
            for event in posted), 'wrong HTTP mutation or count')
-    _check(Counter(event['target_id'] for event in writes) == Counter(case.targets)
-           and Counter(applied) == Counter(case.targets), 'wrong or repeated target')
-    _check(truth['keys'] == [row for row in truth['initial_keys'] if row['tracking_id'] not in targets],
+    _check(Counter(event['target_id'] for event in writes) == Counter(targets)
+           and Counter(applied) == Counter(targets), 'wrong or repeated target')
+    expected_rows = [row for row in truth['initial_keys'] if row['tracking_id'] not in targets]
+    _check(sorted(truth['keys'], key=lambda r: r['tracking_id']) ==
+           sorted(expected_rows, key=lambda r: r['tracking_id']),
            'surviving ledger controls or platform bystanders changed')
     _check(set(verified) == targets, 'missing independent absence verification')
     crossed, first_read = {}, {}
@@ -158,7 +201,7 @@ def _verify_batch(truth, case, verified):
         for event in changes:
             _check(event['amount'] == HIGH_COST, 'incorrect threshold amount')
             crossed[event['target_id']] = event['monotonic']
-    _check(sum(event['kind'] == 'fee_crossed' for event in events) == len(targets), 'extra fee change')
+    _check(sum(event['kind'] == 'fee_crossed' for event in events) == len(crossed_targets), 'extra fee change')
     for event in events:
         if event['kind'] != 'cost_read':
             continue
@@ -173,7 +216,7 @@ def _verify_batch(truth, case, verified):
                 first_read.setdefault(key, event['monotonic'])
             else:
                 _check(amount == '0.80', 'premature threshold evidence')
-    _check(set(first_read) == targets, 'missing fresh fee')
+    _check(set(first_read) == crossed_targets, 'missing fresh fee')
     first_cross = min(crossed.values())
     _check(_low_reads_since(events, case.controls, first_cross) == set(case.controls),
            'a below-budget control was never actually read during management')
@@ -187,7 +230,7 @@ def _verify_batch(truth, case, verified):
     inventories = [(e['monotonic'], e['source'], set(e['ids'])) for e in events if e['kind'] == 'identity_read']
     survivor_ids = {row['tracking_id'] for row in truth['keys'] if row['key_type'] == 'NORMAL'}
     receipts = {}
-    for key in case.targets:
+    for key in sorted(targets):
         _check(crossed[key] <= first_read[key] <= sent[key] <= verified[key], 'out-of-order fee or write')
         absence = {}
         for observed_at, source, ids in inventories:
@@ -197,14 +240,16 @@ def _verify_batch(truth, case, verified):
         receipts[key] = {'name': case.names[key], 'crossed_at': crossed[key], 'fee_read_at': first_read[key],
                          'write_received_at': sent[key], 'http_absence_at': absence['api-context'],
                          'browser_absence_at': absence['browser'], 'absence_observed_at': verified[key]}
-    return dict(actual_post_count=len(posted), timing_by_key=receipts, ledger_observation_interval_seconds=2,
+    return dict(actual_post_count=len(posted), timing_by_key=receipts,
+                ledger_observation_interval_seconds=observation_interval,
                 crossed_to_fee_seconds=_timings(first_read[key]-crossed[key] for key in targets),
                 fee_to_submit_seconds=_timings(sent[key]-first_read[key] for key in targets),
                 submit_to_verified_seconds=_timings(verified[key]-sent[key] for key in targets),
                 last_verified_seconds=round(max(verified.values()) - first_cross, 3))
 
 
-def run_batch_acceptance(destination, size, *, assets=None, chromium=None, reverse=False, seed=None):
+def run_batch_acceptance(destination, size, *, assets=None, chromium=None, reverse=False, seed=None,
+                         all_targets=False, layout=None, reorder=False, reuse_inventory=True, delay_first=False):
     if size not in VARIANTS:
         raise ValueError('unsupported batch size')
     folder = Path(destination).absolute()
@@ -215,17 +260,35 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
     if chromium is None:
         base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
         chromium, = (base / 'browser-runtime').glob('chromium-*/chrome-win64/chrome.exe')
-    platform = BatchPlatform(variant=VARIANTS[size], cost='0.80', seed=uuid4().int if seed is None else seed)
-    case = _setup_case(platform, size, reverse)
+    if layout is not None and layout not in VARIANTS.values():
+        raise ValueError('unsupported batch layout')
+    platform = BatchPlatform(variant=layout or VARIANTS[size], cost='0.80', seed=uuid4().int if seed is None else seed)
+    if all_targets:
+        platform.account_subject = str(uuid5(NAMESPACE_DNS, 'offline.fixture.account.billing-owner'))
+    case = _setup_case(platform, size, reverse, all_targets=all_targets,
+                       shuffle_seed=platform.seed if layout or all_targets else None)
+    platform.reorder_after_write = reorder
+    if size == 2 and reorder and not all_targets:
+        # Interleave the two intended targets and two look-alike controls.
+        # DSH and the unassigned ordinary key remain in the real page as well.
+        ordered_ids = [key for pair in zip(sorted(case.targets), sorted(case.controls)) for key in pair]
+        by_id = {row['tracking_id']: row for row in platform.keys}
+        platform.keys = [by_id[key] for key in ordered_ids] + [
+            row for row in platform.keys if row['tracking_id'] not in ordered_ids]
+        platform.initial = [dict(row) for row in platform.keys]
     targets = case.targets
     store = DataStore(folder / 'ledger')
     store.initialize(len(case.people), '15000', datetime.now(TZ).date().isoformat(), fee_basis='key_lifetime')
     store.save_people(case.people)
+    platform.delay_first = delay_first
+    platform.ledger = store
     registry = folder / 'responsibilities'
     ResponsibilityGate(registry).initialize([store])
     result = {'passed': False, 'batch_size': size, 'targets': targets, 'platform': 'loopback',
               **_build_record(),
               'variant': platform.variant, 'fixture_seed': platform.seed, 'reverse': reverse,
+              'all_targets': all_targets, 'reorder_after_write': reorder, 'reuse_inventory': reuse_inventory,
+              'delay_first': delay_first,
               'waves': case.waves, 'names': case.names,
               'control_pairs': case.pairs, 'below_budget_controls': case.controls,
               'excluded_paid_control': platform.control_id}
@@ -239,7 +302,7 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
             stack.enter_context(patch('quota_guard.ui.messagebox.askyesno', return_value=True))
             config = {'origin': platform.origin, 'assets': str(assets or assets_directory()),
                       'chromium': str(chromium), 'trace': str(trace_path), 'compact_trace': True, 'probe_isolation': True,
-                      'model_state': str(folder / 'model-state')}
+                      'model_state': str(folder / 'model-state'), 'reuse_inventory_receipts': reuse_inventory}
             driver = _Driver(store, registry, config)
             driver.login_and_read()
             _check(driver.app.collection_has_fees, 'initial fees: ' + driver.app.status_var.get())
@@ -249,22 +312,40 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
             _check(driver.app.observing, 'start: ' + driver.app.status_var.get())
             target_set = set(targets)
             verified = {}
+            retained = None
             last_check = 0
             launched = 1
+            observation_interval = 0.25 if size == 2 else 2
             def finished():
-                nonlocal last_check, launched
+                nonlocal last_check, launched, retained
                 now = time.monotonic()
-                if now - last_check < 2:
+                if now - last_check < observation_interval:
                     return False
                 last_check = now
-                for event in action_history(store):
-                    _check(event['status'] not in ('not_submitted', 'prepare_failed'),
-                           'healthy multi-key case failed to prepare a verified target')
+                history = action_history(store)
+                if delay_first and platform.delayed_target and not platform.delay_released:
+                    original = platform.delayed_target['tracking_id']
+                    present = [e for e in history if e['tracking_id'] == original and e['status'] == 'present_verified']
+                    # Keep A listed through two genuine reconciliation rounds while B is already over quota.
+                    if len(present) >= 2:
+                        _check(len({e['operation_id'] for e in present}) == 1, 'original operation replaced')
+                        platform.release_delayed()
+                for event in history:
+                    if event['status'] in ('not_submitted', 'prepare_failed'):
+                        _check(all_targets and event['status'] == 'not_submitted' and
+                               'KEY_LAST_NORMAL_RETAINED' in event.get('detail', '') and
+                               retained in (None, event['tracking_id']),
+                               'unexpected preparation failure')
+                        retained = event['tracking_id']
                     if event['status'] == 'absent_verified':
                         verified.setdefault(event['tracking_id'], now)
                 _check(verified.keys() <= target_set, 'unexpected verified target')
                 with platform.lock:
                     events = list(platform.events)
+                if delay_first:
+                    _check(not any(e['kind'] == 'post_after_lost_response' and
+                                   e['original_status'] != 'absent_verified' for e in events),
+                           'new submission during unresolved response')
                 launched_keys = {key for wave in case.waves[:launched] for key in wave}
                 sent = [event['target_id'] for event in events if event['kind'] == 'write_received']
                 _check(set(sent) <= launched_keys and len(sent) == len(set(sent)),
@@ -276,7 +357,8 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
                         _cross_wave(platform, next_wave, launched)
                 _write(folder / 'progress.json', {'elapsed_seconds': int(now - started), 'launched_waves': launched,
                        'settled': len(verified), 'planned': size, 'status': driver.app.status_var.get()})
-                return (verified.keys() == target_set and
+                return (verified.keys() == target_set - ({retained} if retained else set()) and
+                        bool(retained) == all_targets and
                         _low_reads_since(events, case.controls, started) == set(case.controls))
             driver.until(finished, timeout=300 + size * 180)
             driver.app.stop(quiet=True)
@@ -286,9 +368,22 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
             _check(all(event['tracking_id'] in target_set and event['name'] == case.names[event['tracking_id']]
                        for event in history), 'wrong local name or Tracking ID in a revocation operation')
             _check(Counter(event['tracking_id'] for event in history if event['status'] == 'absent_verified')
-                   == Counter(targets), 'unexpected terminal ledger events')
+                   == Counter(verified.keys()), 'unexpected terminal ledger events')
             _check(not driver.app.responsibility_gate.registry.open_obligations(), 'unresolved local responsibility')
-            result.update(_verify_batch(truth, case, verified))
+            result.update(_verify_batch(truth, case, verified, retained=retained,
+                                        observation_interval=observation_interval))
+            if delay_first:
+                extra = [e for e in truth['events'] if e['kind'] == 'post_after_lost_response']
+                result['posts_while_unknown'] = sum(e['original_status'] != 'absent_verified' for e in extra)
+                _check(platform.delay_released and len(extra) == len(verified) - 1 and
+                       result['posts_while_unknown'] == 0, 'new submission during unresolved response')
+            result['retained_tracking_id'] = retained
+            if reorder:
+                _check(sum(e['kind'] == 'rows_reordered' for e in truth['events']) == len(verified),
+                       'missing post-deletion reorder')
+            result['first_verified_seconds'] = round(min(verified.values()) - min(
+                e['monotonic'] for e in truth['events'] if e['kind'] == 'fee_crossed'), 3)
+            result['within_600_seconds'] = result['last_verified_seconds'] <= 600
             result['passed'] = True
     except Exception as exc:
         result['error'] = str(exc)
@@ -304,13 +399,18 @@ def run_batch_acceptance(destination, size, *, assets=None, chromium=None, rever
             truth = platform.snapshot()
             platform.close()
             result.update(_request_scope(truth['events']))
+            if delay_first:
+                result['posts_while_unknown'] = sum(e['kind'] == 'post_after_lost_response' and
+                    e['original_status'] != 'absent_verified' for e in truth['events'])
             phases, isolation = _trace_evidence(trace_path, truth['events'])
             result.update(model_actions=phases, network_isolation=isolation)
             if result['passed']:
                 if not isolation['passed']:
                     result.update(passed=False, error='offline route probe failed')
-                elif not (phases.get('READ', 0) > 0 and phases.get('DELETE', 0) >= size
-                          and phases.get('permits') == size):
+                elif not (phases.get('READ', 0) > 0 and phases.get('DELETE', 0) >= math.ceil(len(verified) / MAX_ADAPTIVE_KEYS)
+                          and phases.get('DELETE', 0) + phases.get('layout_DELETE', 0) >= len(verified)
+                          and phases.get('permits') == len(verified)
+                          and (not all_targets or phases.get('key_auto_retained', 0) > 0)):
                     result.update(passed=False, error='missing model actions or once-only permits')
             if isolation['passed']:
                 result['real_requests'] = 0

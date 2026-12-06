@@ -13,7 +13,7 @@ from quota_guard.web_operator import WebOperatorError
 
 KEYS = [
     {'name': 'Same name', 'tracking_id': '00000000-0000-0000-0000-000000000001'},
-    {'name': 'Same name', 'tracking_id': '00000000-0000-0000-0000-000000000002'},
+    {'name': 'Control name', 'tracking_id': '00000000-0000-0000-0000-000000000002'},
 ]
 TARGET = KEYS[0]['tracking_id']
 
@@ -342,10 +342,10 @@ class HttpRevocationWorkflowTests(unittest.TestCase):
         self.manager.clear.assert_called_once()
         self.service._revoke_dom_legacy.assert_not_called()
 
-    def test_last_key_refuses_before_session_or_submission(self):
+    def test_forced_last_key_without_stable_principal_refuses_before_session_or_submission(self):
         self.current = [KEYS[0]]
         self.service.anchor = key_fingerprint(self.current)
-        permit = DeletePermit()
+        permit = DeletePermit(purpose='forced')
         with self.assertRaises(RevocationNotSubmitted):
             self.service._revoke('Same name', TARGET, permit)
         self.manager.prepare.assert_not_called()

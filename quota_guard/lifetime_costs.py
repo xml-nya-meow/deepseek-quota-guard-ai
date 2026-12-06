@@ -104,18 +104,33 @@ def _candidate_limit(reader, max_requests):
     return MAX_ADAPTIVE_KEYS if max_requests > 1 and callable(getattr(type(reader), 'read_available', None)) else 1
 
 
-def _read_candidates(reader, start, end, keys):
+def _read_candidates(reader, start, end, keys, observed, remaining):
+    if (remaining >= 2 and len(keys) > 1 and getattr(reader, 'can_read_pair', False) is True):
+        pair = keys[:2]
+        receipts = reader.read_pair([(start, end, key) for key in pair])
+        if len(receipts) != len(pair):
+            raise CostReadError('双页费用回执不完整。', reason_code='COST_SCOPE_MISMATCH')
+        totals, digests, observations = {}, {}, {}
+        for key, (url, payload, began) in zip(pair, receipts):
+            amounts, digest = _parse_segment(url, payload, start, end, [key])
+            totals.update(amounts)
+            digests[key] = digest
+            observations[key] = began
+        return pair, totals, digests, observations, len(receipts)
     if len(keys) == 1:
-        return keys, *_read_segment(reader, start, end, keys)
-    url, payload = reader.read_available(start, end, tracking_ids=list(keys))
-    actual = parse_qs(urlsplit(url).query).get('api_key_tracking_id', [])
-    if sorted(actual) == sorted(keys):
+        amounts, digest = _read_segment(reader, start, end, keys)
         scope = keys
-    elif actual == [keys[0]]:
-        scope = keys[:1]
     else:
-        raise CostReadError('费用回执与本次允许的 Key 范围不一致。', reason_code='COST_SCOPE_MISMATCH')
-    return scope, *_parse_segment(url, payload, start, end, scope)
+        url, payload = reader.read_available(start, end, tracking_ids=list(keys))
+        actual = parse_qs(urlsplit(url).query).get('api_key_tracking_id', [])
+        if sorted(actual) == sorted(keys):
+            scope = keys
+        elif actual == [keys[0]]:
+            scope = keys[:1]
+        else:
+            raise CostReadError('费用回执与本次允许的 Key 范围不一致。', reason_code='COST_SCOPE_MISMATCH')
+        amounts, digest = _parse_segment(url, payload, start, end, scope)
+    return scope, amounts, dict.fromkeys(scope, digest), dict.fromkeys(scope, observed), 1
 
 
 def _observation_source(content, previous_content, previous_source):
@@ -136,19 +151,22 @@ def read_scoped_period_round(reader, start, end, keys, rotation, *, started_mono
     totals, evidence, first_observed = {}, {}, None
     pending = ordered[split:] + ordered[:split]
     limit = _candidate_limit(reader, max_requests)
-    for ordinal in range(min(max_requests, len(pending))):
-        if not pending or ordinal and time.monotonic() - started_monotonic >= target_seconds:
+    requests = 0
+    while pending and requests < max_requests:
+        if requests and time.monotonic() - started_monotonic >= target_seconds:
             break
         observed = (time.time(), time.monotonic())
         rotation['last_key'] = pending[0]
-        actual, amounts, digest = _read_candidates(reader, start, end, pending[:limit])
+        actual, amounts, digests, observations, used = _read_candidates(
+            reader, start, end, pending[:limit], observed, max_requests - requests)
+        requests += used
         rotation['last_key'] = actual[-1]
         del pending[:len(actual)]
-        evidence.update(dict.fromkeys(actual, digest))
+        evidence.update(digests)
         if amounts:
             totals.update(amounts)
             if first_observed is None:
-                first_observed = observed
+                first_observed = min((observations[key] for key in amounts), key=lambda t:t[1])
     if not totals:
         raise CostReadError('指定受管 Key 在所选期间暂无费用明细。', reason_code='NO_USAGE_DATA', retryable=True)
     content = sha256(json.dumps([start, end, ordered, evidence], sort_keys=True).encode()).hexdigest()
@@ -224,7 +242,9 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
     live_reads = {}
     count = len(current) + len(history) + int(oldest_verified is not None)
     emit('lifetime_query_planned', count=len(periods), segment_count=count)
-    for ordinal in range(1, min(max_requests, count) + 1):
+    requests = 0
+    while requests < min(max_requests, count):
+        ordinal = requests + 1
         if (not current and not history and oldest_verified is None
                 or ordinal > 1 and time.monotonic() - started_monotonic >= target_seconds):
             break
@@ -256,7 +276,8 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
              count=len(candidates), start_date=start, end_date=end)
         observed = (time.time(), time.monotonic())
         try:
-            actual, amounts, digest = _read_candidates(reader, start, end, candidates)
+            actual, amounts, digests, observations, used = _read_candidates(
+                reader, start, end, candidates, observed, max_requests - requests)
         except CostReadError as exc:
             if exc.retryable:
                 retry_turns[(key, start, end)] = turn + 1
@@ -264,19 +285,20 @@ def read_lifetime_round(reader, periods, names, account_id, checkpoint, *, emit,
         if len(actual) > 1:
             consumed = set(actual[1:])
             current = [item for item in current if item[1] not in consumed]
-        sequence += 1
+        requests += used
+        sequence += used
         for key in actual:
             retry_turns.pop((key, start, end), None)
             amount = amounts.get(key)
             cells = records[key]['cells']
             if live:
-                live_reads[key] = observed
+                live_reads[key] = observations[key]
             else:
                 was_missing = cells.get(start, {}).get('amount') is None
                 missing[key] += int(amount is None) - int(was_missing)
             cells[start] = {'turn': sequence, 'end': end, 'live': live,
                             'amount': None if amount is None else format(amount, 'f'),
-                            'digest': digest}
+                            'digest': digests[key]}
         emit('lifetime_segment_completed', segment_index=ordinal, segment_count=count,
              count=len(amounts), missing_count=len(actual) - len(amounts))
     with localcontext() as context:

@@ -1,6 +1,6 @@
 # DeepSeek 额度管理 · 内置 4B 网页操作版
 
-**Windows 桌面候选版 `0.2.0a3.dev8`。** 解压后双击 `DeepSeekQuotaGuardAI.exe`，填表、登录、读取费用，在“费用核对”确认后开启自动管理。随包提供 Chromium、本地 4B 网页操作模型和 0.5B 诊断模型。[使用说明](docs/desktop-quickstart.txt)
+**Windows 桌面候选版 `0.2.0a3.dev9`。** 解压后双击 `DeepSeekQuotaGuardAI.exe`，填表、登录、读取费用，在“费用核对”确认后开启自动管理。随包提供 Chromium、本地 4B 网页操作模型和 0.5B 诊断模型。[使用说明](docs/desktop-quickstart.txt)
 
 请把 ZIP 完整解压到较浅的可写目录，然后打开包内的 `DeepSeekQuotaGuardAI` 文件夹。如果 Windows 解压 Chromium 时提示路径过长或找不到文件，请缩短解压位置后重新解压。
 
@@ -8,7 +8,9 @@
 
 **模型与程序分工。** Qwen3-4B-Instruct-2507（Q4_K_M）在本机根据当前网页找出下一步操作。程序验证目标账户、完整 Tracking ID、账单期间和金额，决定是否达线，控制一次性提交，再核实平台列表。随包的 0.5B 模型解释脱敏诊断，模型和浏览器都能离线启动。
 
-dev8 缩短了多枚 Key 同时达额后的等待时间。在网页支持多选时，一次可核对最多三枚的费用。每枚 Key 仍按自己的额度、最新读数和一次性许可独立处理。[多枚 Key 处理耗时与验证](docs/multi-key-performance-20261202.md) · [运行期间的故障恢复记录](docs/unattended-recovery.md) · [早期 Windows 成品验收记录](docs/desktop-evidence-20261125.md)
+dev9 处理多枚达额 Key 时，用上一枚删除后取得的完整清单帮助定位下一枚。每次提交前仍核对当前账户、完整 Tracking ID、名称和存留的普通 Key。名单重排不影响绑定，选中目标有同名项时暂停处理。自动管理最多删到剩一枚普通 Key，页面中的 DSH 应用管理项不计入这个数量。如果提交后暂时无法核实结果，同账户继续查费，等原操作结清后再处理下一枚。[本轮改动和离线验证](docs/inventory-reuse-20261206.md)
+
+dev8 已支持在网页允许多选时一次核对最多三枚的费用。每枚 Key 按自己的额度、最新读数和一次性许可独立处理。[多枚 Key 处理耗时与验证](docs/multi-key-performance-20261202.md) · [运行期间的故障恢复记录](docs/unattended-recovery.md) · [早期 Windows 成品验收记录](docs/desktop-evidence-20261125.md)
 
 **多枚 Key 同时达额时要等多久？** 在同一台 Windows 测试机和相同模拟名单上，从一批 Key 同时越线到最后一枚核实，30 枚多选页从 39 分 51 秒缩短到 **19 分 27 秒**，100 枚逐行页从 2 小时 5 分 16 秒缩短到 **56 分 00 秒**（dev5 → dev8）。两种场景中每枚目标各提交一次，各自的三枚对照 Key 全部保留。百枚场景的逐行读费请求从 147 次增至 192 次。巡检设置控制两轮之间的等待，实际停用时间还包括平台出账、模型读费、排队和核实。[成品对照与测试条件](docs/multi-key-performance-20261202.md)
 

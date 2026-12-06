@@ -178,7 +178,8 @@ class BatchCliTests(unittest.TestCase):
                          [{'tracking_ids': [platform.target_id], 'requests': 1}])
 
     def test_reverse_only_valid_in_explicit_batch_mode_with_its_own_directory(self):
-        for args in (['--batch-reverse'], ['--smoke', '--data-dir', 'x', '--batch-reverse'],
+        for args in (['--batch-reverse'], ['--batch-reorder'], ['--batch-fresh-inventory'], ['--batch-delay-first'],
+                     ['--smoke', '--data-dir', 'x', '--batch-reverse'],
                      ['--batch-seed', '0'], ['--smoke', '--data-dir', 'x', '--batch-seed', '17'],
                      ['--batch-operator-acceptance', '2', '--batch-reverse']):
             with self.subTest(args=args), patch('sys.argv', ['main', *args]), patch('sys.stderr'), \
@@ -208,9 +209,46 @@ class BatchCliTests(unittest.TestCase):
             self.assertEqual(main.main(), 0)
         run.assert_called_once_with(Path('operator-acceptance-replay'), 100, reverse=False, seed=seed)
 
+    def test_reorder_and_fresh_inventory_change_only_offline_batch_arguments(self):
+        args = ['main', '--batch-operator-acceptance', '2', '--data-dir', 'operator-acceptance-fresh',
+                '--batch-reorder', '--batch-fresh-inventory', '--batch-delay-first']
+        with patch('sys.argv', args), patch('quota_guard.batch_acceptance.run_batch_acceptance',
+                                            return_value={'passed': True, 'real_requests': 0}) as run:
+            self.assertEqual(main.main(), 0)
+        run.assert_called_once_with(Path('operator-acceptance-fresh'), 2, reverse=False, seed=None,
+                                    reorder=True, reuse_inventory=False, delay_first=True)
+
+    def test_all_target_case_has_no_surviving_platform_controls_and_replays_permutation(self):
+        def setup(seed):
+            platform = OfflinePlatform(variant='direct')
+            case = _setup_case(platform, 100, False, all_targets=True, shuffle_seed=seed)
+            ordered = [row['tracking_id'] for row in platform.keys]
+            self.assertEqual(len(ordered), 100)
+            self.assertCountEqual(ordered, case.targets)
+            self.assertFalse(case.controls)
+            self.assertNotIn(platform.control_id, ordered)
+            return ordered
+        self.assertEqual(setup(11), setup(11))
+        self.assertNotEqual(setup(11), setup(12))
+
 
 @unittest.skipUnless(os.name == 'nt', 'requires Windows browser Job ownership')
 class BatchLoopbackWorkflowTests(unittest.TestCase):
+    def test_pending_platform_write_holds_following_target_until_original_absence(self):
+        from playwright.sync_api import sync_playwright
+        from quota_guard import batch_acceptance
+        with sync_playwright() as pw:
+            chromium = Path(pw.chromium.executable_path)
+        with tempfile.TemporaryDirectory() as work, \
+                patch('quota_guard.operator_acceptance._offline_worker', scripted_batch_worker):
+            outcome = batch_acceptance.run_batch_acceptance(
+                Path(work) / 'operator-acceptance-delayed', 2, assets=work, chromium=chromium,
+                seed=31648, reorder=True, delay_first=True)
+            self.assertTrue(outcome['passed'], outcome.get('error', outcome))
+            self.assertEqual(outcome['posts_while_unknown'], 0)
+            self.assertEqual(outcome['actual_post_count'], 2)
+            self.assertEqual(outcome['real_requests'], 0)
+
     def test_scripted_two_target_desktop_workflow_returns_receipts_and_network_probes(self):
         from playwright.sync_api import sync_playwright
         from quota_guard import batch_acceptance

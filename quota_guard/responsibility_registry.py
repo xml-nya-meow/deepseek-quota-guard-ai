@@ -20,6 +20,7 @@ import stat
 from uuid import UUID, uuid4
 
 from .core import GuardError
+from .account_principal import is_principal
 
 
 SCHEMA = 4
@@ -34,6 +35,7 @@ _ERRORS = {
     'REGISTRY_BUSY': '共享责任登记正被其他操作占用；本次未取得新写入权。',
     'REGISTRY_INITIALIZING': '共享责任范围尚未完成建立或迁移；已暂停新写入。',
     'REGISTRY_OCCUPIED': '本机当前 Windows 用户范围内仍有未结责任；请先核实原操作。',
+    'REGISTRY_ACCOUNT_PENDING': '同一账户或身份尚未区分的账户有撤销待核实，已暂停新删除；继续读取费用并核实原操作。',
     'REGISTRY_LEDGER_MISMATCH': '账本身份、原登记路径或检查点不一致；不能接管或开启新写入。',
     'REGISTRY_RECEIPT_MISMATCH': '责任回执与原操作或代次不一致；未修改共享责任。',
     'REGISTRY_TRANSITION_REJECTED': '当前责任阶段不允许此变更；原责任保留。',
@@ -91,9 +93,18 @@ def _matches(pattern, value):
 
 
 def validate_account_scope(scope):
-    if scope is not None and scope != VERIFIED_TARGETS and not _matches(_HEX64, scope):
+    if scope is not None and scope != VERIFIED_TARGETS and not is_principal(scope) and not _matches(_HEX64, scope):
         raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
     return scope
+
+
+def account_scope_for(account):
+    # Earlier versions used an inventory fingerprint which changes as keys disappear.
+    return account if is_principal(account) else VERIFIED_TARGETS
+
+
+def shares_write_scope(left, right):
+    return left == right or not is_principal(left) or not is_principal(right)
 
 
 def validate_receipt(value):
@@ -742,12 +753,7 @@ class ResponsibilityRegistry:
                     return Receipt(meta['epoch'], ledger_id, operation_id, target_hash, previous['generation'])
                 raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
             if not migration:
-                occupied = db.execute("SELECT 1 FROM obligations o LEFT JOIN target_slots s USING(generation) "
-                    "WHERE o.phase!='settled' AND (s.account_scope IS NULL OR ? IS NULL OR "
-                    "(s.target_hash=? AND (s.account_scope=? OR s.account_scope=? OR ?=?))) LIMIT 1",
-                    (account_scope, target_hash, account_scope, VERIFIED_TARGETS, account_scope, VERIFIED_TARGETS))
-                if occupied.fetchone():
-                    raise RegistryError('REGISTRY_OCCUPIED')
+                self._check_write_slot(db, account_scope, target_hash)
             generation = meta['generation'] + 1
             phase, origin = ('possible_send', 'migration') if migration else ('declared', 'claim')
             db.execute('INSERT INTO obligations VALUES(?,?,?,?,?,?,NULL)',
@@ -777,6 +783,17 @@ class ResponsibilityRegistry:
     def register_unresolved(self, ledger_id, operation_id, target_hash, *, expected_checkpoint):
         raise RegistryError('REGISTRY_PLAN_REQUIRED')
 
+    @staticmethod
+    def _check_write_slot(db, scope, target_hash, *, own_generation=0):
+        rows = db.execute("SELECT s.account_scope,o.target_hash FROM obligations o "
+                          "LEFT JOIN target_slots s USING(generation) "
+                          "WHERE o.phase!='settled' AND o.generation!=?", (own_generation,))
+        for row in rows:
+            if scope is None or row['account_scope'] is None or row['target_hash'] == target_hash:
+                raise RegistryError('REGISTRY_OCCUPIED')
+            if shares_write_scope(scope, row['account_scope']):
+                raise RegistryError('REGISTRY_ACCOUNT_PENDING')
+
     def _matching(self, db, meta, receipt):
         receipt = validate_receipt(receipt)
         row = db.execute('SELECT * FROM obligations WHERE generation=?', (receipt.generation,)).fetchone()
@@ -792,6 +809,10 @@ class ResponsibilityRegistry:
             if recovery['recovery_id'] is not None or row['phase'] == 'settled' or row['origin'] != 'claim':
                 raise RegistryError('REGISTRY_TRANSITION_REJECTED')
             if row['phase'] == 'declared':
+                scope = db.execute('SELECT account_scope FROM target_slots WHERE generation=?',
+                                   (receipt.generation,)).fetchone()
+                self._check_write_slot(db, scope[0] if scope else None, receipt.target_hash,
+                                       own_generation=receipt.generation)
                 # The production gate durably witnesses the send boundary in
                 # the original ledger here. Holding this same registry lock
                 # prevents a recovery precheck from racing that local write.

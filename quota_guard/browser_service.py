@@ -6,11 +6,13 @@ durable UI-side intent and a fresh, single-use authorization before its click.
 """
 from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from queue import Queue, Empty
 from threading import Thread
+from types import MappingProxyType
 from urllib.parse import urlparse, parse_qs
 import json
 import os
@@ -20,6 +22,7 @@ import time
 import uuid
 
 from . import MAX_INVENTORY_KEYS
+from .account_principal import PRINCIPAL_URLS, browser_account_tag, is_principal, matched_principal
 from .core import AccountMismatch, GuardError, _identifier, clean_name
 from .browser_startup import (BrowserStartupError, BrowserTempPathError,
                               check_browser_loopback, is_temp_path_too_long)
@@ -240,8 +243,27 @@ def cost_identity_coverage(keys, totals):
     }
 
 
+def _tracking_ids_by_name(keys):
+    names = {}
+    for row in keys:
+        names.setdefault(row['name'], []).append(row['tracking_id'])
+    return MappingProxyType({name: tuple(ids) for name, ids in names.items()})
+
+
+@dataclass(frozen=True)
+class _VerifiedInventory:
+    page: object
+    context: object
+    principal: str | None
+    observed: float
+    anchor: str
+    headers: tuple
+    by_name: MappingProxyType
+
+
 class BrowserService:
     """All Playwright objects stay on one worker thread; UI receives Futures."""
+    reuse_inventory_receipts = True
     def __init__(self, diagnostics_dir=None):
         from .diagnostics import DiagnosticLog
         self.diagnostics = DiagnosticLog(diagnostics_dir) if diagnostics_dir else None
@@ -315,6 +337,7 @@ class BrowserService:
                     self._log('browser_action_finished', action=action, success=True, result=result)
                     future.set_result(result)
                 except Exception as exc:
+                    self._verified_inventory = None
                     if action == 'read_keys':
                         self.anchor = None
                         self.known_keys = set()
@@ -351,6 +374,9 @@ class BrowserService:
         # and launch a replacement while the previous model is still running.
         context, browser, pw = (getattr(self, name, None) for name in ('context', 'browser', 'pw'))
         self.context = self.browser = self.pw = self.page = None
+        self._verified_inventory = None
+        self._bound_principal = self._observed_principal = None
+        self._principal_observations = {}
         self.anchor = None
         self.known_keys = set()
         self._last_key_snapshot = None
@@ -471,6 +497,7 @@ class BrowserService:
 
     def _login(self):
         self._stage('正在重建登录会话')
+        self._bound_principal = None
         self._dispose_browser()
         self._ensure_browser()
         self.page.goto(BASE + '/api_keys', wait_until='domcontentloaded')
@@ -503,10 +530,15 @@ class BrowserService:
             arg=number, timeout=3000)
 
     def _keys(self):
+        self._verified_inventory = None
         self._stage('正在核验完整 Key 列表')
         page = self.page
         install_optional_notice_handler(page)
         pending = set()
+        self._principal_observations = {}
+        self._observed_principal = None
+        subject_responses = {}
+        inventory_request = None
         failed = False
 
         def started(request):
@@ -514,10 +546,18 @@ class BrowserService:
                 pending.add(request)
 
         def finished(request):
-            nonlocal failed
+            nonlocal failed, inventory_request
             if request in pending:
                 response = request.response()
                 failed = failed or response is None or response.status >= 400
+                if (response is not None and request.url in PRINCIPAL_URLS and request.method == 'GET'
+                        and request.frame == page.main_frame):
+                    # Two responses for the same source during this navigation
+                    # cannot be paired unambiguously with the other source.
+                    subject_responses[request.url] = None if request.url in subject_responses else response
+                elif (response is not None and request.url == BASE + '/api/v0/users/get_api_keys'
+                      and request.method == 'GET' and request.frame == page.main_frame):
+                    inventory_request = request
                 pending.discard(request)
 
         def rejected(request):
@@ -588,6 +628,14 @@ class BrowserService:
                                             'page_fingerprints': page_fingerprints, 'target_pages': target_pages}
                                 keys = parse_key_table(snapshot)
                             self._last_key_snapshot = snapshot
+                            if inventory_request and all(subject_responses.get(url) is not None for url in PRINCIPAL_URLS):
+                                responses = [subject_responses[url] for url in PRINCIPAL_URLS]
+                                session = inventory_request.header_value('authorization')
+                                if session and all(r.request.header_value('authorization') == session for r in responses):
+                                    tags = [browser_account_tag(response) for response in responses]
+                                    self._observed_principal = matched_principal(tags)
+                                    if self._observed_principal:
+                                        self._principal_observations = dict(zip(('current', 'summary'), tags))
                             self._log('key_list_verified', key_count=len(keys))
                             return keys
                 page.wait_for_timeout(100)
@@ -639,6 +687,7 @@ class BrowserService:
         HTTP target and surviving control Key before any deletion permit.
         """
         self.anchor = None
+        self._bound_principal = None
         self.known_keys = set()
         self._last_key_snapshot = None
         args = identity_read_args({'account_id': account_id, 'known_keys': known_keys})
@@ -646,7 +695,7 @@ class BrowserService:
         keys = self._keys()
         if not keys:
             raise GuardError('平台没有可绑定的 Key；无法确认当前账户。')
-        identity = check_identity(keys, **args)
+        identity = self._bind_account(keys, **args)
         reader = getattr(self, '_cost_reader', None)
         if reader is not None and getattr(self, '_cost_reader_identity', None) != identity:
             reader.clear()
@@ -654,7 +703,19 @@ class BrowserService:
             self._cost_reader_identity = None
         self.anchor = key_fingerprint(keys)
         self.known_keys = {key['tracking_id'] for key in keys}
-        return {'keys': keys, 'account_id': identity}
+        result = {'keys': keys, 'account_id': identity}
+        if is_principal(identity):
+            result['account_observations'] = dict(self._principal_observations)
+        return result
+
+    def _bind_account(self, keys, account_id, known_keys):
+        self._bound_principal = None
+        observed = getattr(self, '_observed_principal', None)
+        identity = check_identity(keys, account_id, known_keys, observed)
+        # For an old ledger, bind a newly observed principal only after its
+        # original inventory continuity passed. Keep the ledger's original ID.
+        self._bound_principal = observed if is_principal(observed) else None
+        return identity
 
     def _collect(self, start_date, account_id='', known_keys=(), operation_id='', managed_names=None,
                  fee_basis='period', lifetime_checkpoint=None):
@@ -676,11 +737,9 @@ class BrowserService:
         self._check_login_ready()
         started_wall, started_monotonic = time.time(), time.monotonic()
         keys = self._keys()
-        if not keys:
+        if not keys and not is_principal(account_id):
             raise GuardError('平台没有可绑定的 Key；无法确认当前账户。')
-        # A local binding marker, NOT a DeepSeek account identifier. Existing
-        # bindings must have a surviving public Tracking ID to prove continuity.
-        identity = check_identity(keys, account_id, known_keys)
+        identity = self._bind_account(keys, account_id, known_keys)
         self.anchor = key_fingerprint(keys)
         self.known_keys = {k['tracking_id'] for k in keys}
         end = datetime.now(TZ).date().isoformat()
@@ -692,13 +751,14 @@ class BrowserService:
                 if len(matches) > 1:
                     raise GuardError('受管姓名在平台对应多个 Key，未发送费用请求。')
                 selected_ids.extend(matches)
-        reader = self._current_cost_reader(identity, started_monotonic + 540)
         result = {'keys': keys, 'account_id': identity, 'totals': None,
                   'start_date': start_date, 'end_date': end,
                   'source_id': '', 'reason_code': 'NOT_COLLECTED', 'retryable': False,
                   'collection_started_wall': started_wall,
                   'collection_started_monotonic': started_monotonic,
                   'message': 'Key 列表已读取；尚未取得可核验的完整周期费用。'}
+        if is_principal(identity):
+            result['account_observations'] = dict(self._principal_observations)
         if selected_ids is not None:
             result['requested_tracking_ids'] = selected_ids
             self._log('cost_scope_selected', count=len(selected_ids),
@@ -709,6 +769,7 @@ class BrowserService:
                 result.update(reason_code='NO_MANAGED_KEYS',
                               message='本次没有可查询的受管 Key，未发送费用请求。')
                 return result
+        reader = self._current_cost_reader(identity, started_monotonic + 540)
         payload = None
         rotate_keys = isinstance(reader, AIConsoleCostReader) and selected_ids is not None and len(selected_ids) > 1
         self._log('cost_http_started', start_date=start_date, end_date=end,
@@ -747,6 +808,9 @@ class BrowserService:
                 url, payload = reader.read(start_date, end, tracking_ids=selected_ids)
                 result['totals'] = parse_cost_response(payload, url, start_date, end,
                                                       tracking_ids=selected_ids)
+            if is_principal(identity) and (key_fingerprint(self._keys()) != self.anchor
+                    or self._observed_principal != identity):
+                raise AccountMismatch('费用读取期间账号或 Key 列表已变化。')
             result['coverage_summary'] = cost_identity_coverage(keys, result['totals'])
             self._log('cost_identity_coverage', fee_id_source='api_key.tracking_id',
                       key_id_source='tracking_id_column', **result['coverage_summary'])
@@ -794,9 +858,9 @@ class BrowserService:
         try:
             with manager.capture(self.page):
                 keys = self._keys()
-                if not keys:
+                if not keys and not is_principal(account_id):
                     raise GuardError('平台没有可绑定的 Key；无法确认当前账户。')
-                identity = check_identity(keys, account_id, known_keys)
+                identity = self._bind_account(keys, account_id, known_keys)
                 self.anchor = key_fingerprint(keys)
                 self.known_keys = {key['tracking_id'] for key in keys}
                 selected = []
@@ -812,6 +876,8 @@ class BrowserService:
                     'retryable': False, 'collection_started_wall': started_wall,
                     'collection_started_monotonic': started_monotonic,
                     'message': '正在核验受管 Key 的创建日期及创建以来费用。'}
+                if is_principal(identity):
+                    result['account_observations'] = dict(self._principal_observations)
                 self._log('cost_scope_selected', count=len(selected), scope_kind='managed_keys',
                           fee_basis='key_lifetime', operation_id=operation_id)
                 if not selected:
@@ -839,7 +905,8 @@ class BrowserService:
                         retry_turns=self._lifetime_retry_turns)
                     self._stage('正在复核费用期间的 Key 身份与创建日期')
                     after_origins = manager.read_creation_times(keys, selected, observed_wall=started_wall)
-                    if after_origins != origins or key_fingerprint(self._keys()) != self.anchor:
+                    if (after_origins != origins or key_fingerprint(self._keys()) != self.anchor
+                            or is_principal(identity) and self._observed_principal != identity):
                         raise CostReadError('读取期间 Key 身份或创建日期发生变化，本次结果未应用。',
                                             reason_code='LIFETIME_IDENTITY_CHANGED', retryable=True)
                     result['key_periods'] = periods
@@ -900,8 +967,31 @@ class BrowserService:
         self.page.bring_to_front()
         return {'message': '已定位对应 Key 行；请自行核对后点击垃圾桶及确认。'}
 
-    def _verify_revoke(self, name, tracking_id, known_keys=(), *, http_keys=None):
-        keys = self._keys()
+    def _verify_revoke(self, name, tracking_id, known_keys=(), *, http_keys=None, account_principal=None,
+                       confirmed_submission=False, require_http=False):
+        self._verified_inventory = None
+        observed = time.monotonic()
+        if account_principal is not None and not is_principal(account_principal):
+            raise GuardError('原操作的账号主体证据格式无效。')
+        if (account_principal or require_http) and http_keys is None:
+            # A new process has no previous manager or HTTP snapshot.
+            from .platform_keys import ConsoleKeyManager
+            manager = ConsoleKeyManager(self.context, emit=self._log)
+            try:
+                with manager.capture(self.page):
+                    keys = self._keys()
+                    if account_principal and getattr(self, '_observed_principal', None) != account_principal:
+                        raise AccountMismatch('当前会话未重新证明原操作的账号主体。')
+                    manager.prepare(self.page, allow_cost_fallback=False)
+                    http_keys = manager.read_keys(comparison_keys=keys)
+                    if account_principal:
+                        manager.verify_session_principal(account_principal)
+            finally:
+                manager.clear()
+        else:
+            keys = self._keys()
+        if account_principal and getattr(self, '_observed_principal', None) != account_principal:
+            raise AccountMismatch('当前平台账号与原操作的账号证据不一致。')
         if http_keys is not None and (
                 {(key['name'], key['tracking_id']) for key in keys}
                 != {(key['name'], key['tracking_id']) for key in http_keys}):
@@ -916,15 +1006,50 @@ class BrowserService:
             return {'absent': False, 'present': True}
         # Persisted bindings survive application restarts. A remaining bound Key
         # proves continuity; a completely empty/unrelated account cannot do so.
-        if not current.intersection(expected - {tracking_id}):
+        if not account_principal and not current.intersection(expected - {tracking_id}):
             raise GuardError('没有其他存活的已知 Key 可核验账户连续性；不能确认停用结果。')
         absent = tracking_id in expected and tracking_id not in current
         if not absent and {'name': name, 'tracking_id': tracking_id} not in keys:
             raise GuardError('当前 Key 的名字或身份发生变化，需人工核实。')
         if absent:
+            previous_anchor = getattr(self, 'anchor', None)
             self.known_keys = current
             self.anchor = key_fingerprint(keys)
+            snapshot = getattr(self, '_last_key_snapshot', None)
+            # Recovery checks and external list changes establish no shortcut.
+            # Only an exact single deletion from the previous set can seed it.
+            if (confirmed_submission and self.reuse_inventory_receipts and http_keys is not None and keys
+                    and current == expected - {tracking_id} and isinstance(snapshot, dict)
+                    and not snapshot.get('paging') and snapshot.get('headers')
+                    and previous_anchor == key_fingerprint([*keys, {'name':name, 'tracking_id':tracking_id}])):
+                self._verified_inventory = _VerifiedInventory(
+                    self.page, self.context, account_principal, observed, self.anchor, tuple(snapshot['headers']),
+                    _tracking_ids_by_name(keys))
         return {'absent': absent, 'present': not absent}
+
+    def _current_view_matches(self, hint):
+        """Compare the whole rendered single-page ID/name set without a navigation."""
+        if self.page.url != BASE + '/api_keys':
+            return False
+        snapshot = self.page.evaluate(_KEY_TABLE_JS)
+        if snapshot.get('paging') or tuple(snapshot.get('headers', ())) != hint.headers:
+            return False
+        try:
+            keys = parse_key_table(snapshot)
+        except GuardError:
+            return False
+        return key_fingerprint(keys) == hint.anchor
+
+    def _take_inventory_hint(self, name, tracking_id):
+        hint = getattr(self, '_verified_inventory', None)
+        self._verified_inventory = None
+        if (hint is None or not self.reuse_inventory_receipts or hint.page is not self.page
+                or hint.context is not self.context or hint.anchor != self.anchor
+                or hint.principal != getattr(self, '_bound_principal', None)
+                or not 0 <= time.monotonic() - hint.observed < 30
+                or hint.by_name.get(name) != (tracking_id,) or not self._current_view_matches(hint)):
+            return None
+        return hint
 
     @contextmanager
     def _key_preparation_step(self, phase, stage):
@@ -942,7 +1067,7 @@ class BrowserService:
             raise RevocationNotSubmitted(reason_code='KEY_DIAGNOSTIC_FAILED') from None
 
     @contextmanager
-    def _prepared_http_target(self, name, tracking_id):
+    def _prepared_http_target(self, name, tracking_id, *, purpose='forced'):
         """Shared read-only preparation; its yielded state is never cached.
 
         The caller chooses inspection or permit/submit after all checks pass.
@@ -963,25 +1088,48 @@ class BrowserService:
                     preparation_phase = 'KEY_LIST_READ_FAILED'
                     phase = 'key_list'
                     with self._key_preparation_step(phase, '正在只读核验账户与完整 Key 列表'):
-                        keys = self._keys()
-                        target = {'name': name, 'tracking_id': tracking_id}
-                        if target not in keys or key_fingerprint(keys) != self.anchor:
+                        hint = self._take_inventory_hint(name, tracking_id)
+                        if hint is None:
+                            keys = self._keys()
+                            matches = _tracking_ids_by_name(keys).get(name, ())
+                            if len(matches) > 1:
+                                raise RevocationNotSubmitted(reason_code='KEY_TARGET_NAME_AMBIGUOUS')
+                            if matches != (tracking_id,) or key_fingerprint(keys) != self.anchor:
+                                raise RevocationNotSubmitted(reason_code='KEY_ACCOUNT_CHANGED')
+                            expected = {key['tracking_id'] for key in keys}
+                        else:
+                            expected = set(self.known_keys)
+                        principal = getattr(self, '_bound_principal', None)
+                        if is_principal(principal) and principal != getattr(self, '_observed_principal', None):
                             raise RevocationNotSubmitted(reason_code='KEY_ACCOUNT_CHANGED')
-                        expected = {key['tracking_id'] for key in keys}
-                        if len(expected) < 2:
+                        if purpose != 'automatic' and len(expected) < 2 and not is_principal(principal):
                             raise RevocationNotSubmitted(reason_code='KEY_LAST_TARGET')
                     preparation_phase = 'KEY_BOOTSTRAP_FAILED'
                     phase = 'authorization'
                     with self._key_preparation_step(phase, '正在取得本次管理授权'):
+                        if hint is not None:
+                            # Obtain fresh authorization from a genuine navigation.
+                            # This complete current DOM is also the independent
+                            # inventory check paired with the upcoming HTTP GET.
+                            current = self._keys()
+                            if (key_fingerprint(current) != hint.anchor or is_principal(principal)
+                                    and principal != getattr(self, '_observed_principal', None)):
+                                raise RevocationNotSubmitted(reason_code='KEY_ACCOUNT_CHANGED')
+                            keys = current
                         manager.prepare(self.page, allow_cost_fallback=False)
                     preparation_phase = 'KEY_TARGET_READ_FAILED'
                     phase = 'target_http'
                     with self._key_preparation_step(phase, '正在通过 HTTP 核验完整目标信息'):
                         prepared = manager.read_target(name, tracking_id, keys)
+                        if purpose == 'automatic':
+                            manager.require_normal_survivor(prepared)
                     preparation_phase = 'KEY_ACCOUNT_RECHECK_FAILED'
                     phase = 'account_recheck'
                     with self._key_preparation_step(phase, '正在只读复核账户与目标身份'):
-                        if key_fingerprint(self._keys()) != self.anchor:
+                        if hint is not None and self._current_view_matches(hint):
+                            self._log('verified_inventory_reused', key_count=len(keys))
+                        elif (key_fingerprint(self._keys()) != self.anchor or is_principal(principal)
+                                and principal != getattr(self, '_observed_principal', None)):
                             raise RevocationNotSubmitted(reason_code='KEY_ACCOUNT_CHANGED')
                 preparation_phase = 'KEY_DIAGNOSTIC_FAILED'
                 self._log('key_preparation_completed', channel='console_http', status='passed',
@@ -1006,8 +1154,11 @@ class BrowserService:
         """Exercise the real read-only preparation path, then discard its state."""
         try:
             with self._prepared_http_target(name, tracking_id) as (_manager, _prepared, expected):
-                return {'preflight_passed': True, 'name': name, 'tracking_id': tracking_id,
-                        'key_count': len(expected)}
+                result = {'preflight_passed': True, 'name': name, 'tracking_id': tracking_id,
+                          'key_count': len(expected)}
+                if len(expected) == 1:
+                    result['account_principal'] = self._bound_principal
+                return result
         except Exception as exc:
             reason = exc.reason_code if isinstance(exc, RevocationNotSubmitted) else 'PREPARATION_FAILED'
             raise KeyInspectionError(reason_code=reason) from None
@@ -1019,8 +1170,16 @@ class BrowserService:
         The original short permit begins only when the final browser POST is
         paused at the route, after all model inference and confirmation steps.
         """
-        with self._prepared_http_target(name, tracking_id) as (manager, prepared, expected):
+        with self._prepared_http_target(name, tracking_id, purpose=permit.purpose) as (manager, prepared, expected):
             deadline = time.monotonic() + 180
+            principal = getattr(self, '_bound_principal', None)
+            def check_at_request(request):
+                manager.verify_request_session(request)
+                manager.verify_request_target(prepared, automatic=permit.purpose == 'automatic')
+                if is_principal(principal):
+                    return manager.verify_session_principal(principal)
+                return None
+            permit.require_request_check(check_at_request)
             try:
                 runtime = self._get_operator_runtime(deadline=deadline)
                 WebOperator(self.page, runtime, emit=self._log, stage=self._stage).delete(
@@ -1032,13 +1191,18 @@ class BrowserService:
                         and not getattr(exc, 'may_have_submitted', False)):
                     raise RevocationNotSubmitted(
                         '本地 AI 操作在提交前停止，尚未进入撤销提交步骤。\n' + str(exc),
-                        reason_code='PREPARATION_FAILED') from None
+                        reason_code=exc.reason_code if exc.reason_code == 'KEY_LAST_NORMAL_RETAINED'
+                        else 'PREPARATION_FAILED') from None
                 raise
             self._stage('正在独立核验平台撤销结果')
             # A frontend may optimistically remove a row. Require a separate
             # server GET as well as the reloaded DOM and surviving known anchor.
             http_keys = manager.read_keys()
-            result = self._verify_revoke(name, tracking_id, expected, http_keys=http_keys)
+            verified = {'account_principal': principal} if is_principal(principal) else {}
+            if verified:
+                manager.verify_session_principal(principal)
+            result = self._verify_revoke(name, tracking_id, expected, http_keys=http_keys,
+                                         confirmed_submission=True, **verified)
             if result.get('absent') is not True:
                 raise GuardError('平台仍显示该 Key，撤销结果未确认；已暂停，不自动重试。')
             return result
@@ -1156,10 +1320,14 @@ def key_fingerprint(keys):
                              ensure_ascii=False).encode()).hexdigest()
 
 
-def check_identity(keys, account_id, known_keys):
+def check_identity(keys, account_id, known_keys, observed_principal=None):
+    if is_principal(account_id):
+        if account_id != observed_principal:
+            raise AccountMismatch('当前平台会话未重新证明原账本的账号主体。')
+        return account_id
     if account_id:
         current = {k['tracking_id'] for k in keys}
         if not current.intersection(known_keys):
             raise AccountMismatch('没有仍存在的已绑定 Key 可确认账户连续性；请登录原账户或选择其他账本，未重建或清零数据。')
         return account_id
-    return key_fingerprint(keys)
+    return observed_principal if is_principal(observed_principal) else key_fingerprint(keys)

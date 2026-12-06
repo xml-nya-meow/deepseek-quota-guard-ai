@@ -201,14 +201,22 @@ class ForceToAutoTests(unittest.TestCase):
         self.assertEqual([action for action, _ in browser.calls], ['read_keys', 'revoke', 'collect'])
         self.mocks[2].assert_not_called()
 
-    def test_unknown_force_result_blocks_new_read_and_auto_retry(self):
+    def test_unknown_force_result_allows_fresh_read_and_original_verification_only(self):
         browser = self.force_first(result={'absent': False})
         self.assertEqual(self.store.latest_action('test-key-a'), 'unknown_result')
-        self.app.start()
+        original = self.store.latest_action_record('test-key-a')['operation_id']
+        fresh = self.begin_start_refresh(browser)
+        fresh.set_result(self.valid_collection())
         self.pump()
-        self.assert_stopped()
-        self.assertEqual([action for action, _ in browser.calls], ['read_keys', 'revoke'])
-        self.mocks[2].assert_not_called()
+        self.assertEqual([action for action, _ in browser.calls], ['read_keys', 'revoke', 'collect', 'verify_revoke'])
+        browser.futures[-1].set_result({'present': True, 'absent': False})
+        self.pump()
+        self.assertTrue(self.app.observing)
+        self.assertFalse(self.app.automatic)
+        retained = self.store.latest_action_record('test-key-a')
+        self.assertEqual((retained['operation_id'], retained['status']), (original, 'present_verified'))
+        self.assertIsNotNone(self.app.timer)
+        self.assertEqual([a for a, _ in browser.calls].count('revoke'), 1)
 
     def test_declining_start_after_refresh_keeps_fresh_read_without_enabling_management(self):
         browser = self.force_first()

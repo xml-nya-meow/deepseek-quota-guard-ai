@@ -125,16 +125,19 @@ class UnattendedCycleTests(unittest.TestCase):
         self.remote.totals['unattended-1'] = Decimal(12)
         self.fire_poll()
         self.wait_for_poll()
-        self.assertEqual(self.remote.submitted, ['unattended-0'])
         self.assertEqual(self.store.read_evaluation()[1]['spent'], Decimal(12))
+        self.assertEqual(self.store.latest_action('unattended-0'), 'present_verified')
+        self.assertEqual(self.remote.submitted, ['unattended-0'])
+        open_receipts = self.app.responsibility_gate.registry.open_obligations()
+        self.assertEqual([item['receipt']['operation_id'] for item in open_receipts], [original])
         self.remote.keys.remove(self.keys[0])
         self.fire_poll()
         self.drive(lambda: len(self.remote.revoke_futures) == 2 and self.remote.revoke_futures[-1].args['permit'].allowed)
+        record = self.store.latest_action_record('unattended-0')
+        self.assertEqual((record['operation_id'], record['status']), (original, 'absent_verified'))
         self.remote.finish(self.remote.revoke_futures[-1])
         self.wait_for_poll()
         self.assertEqual(self.remote.submitted, ['unattended-0', 'unattended-1'])
-        record = self.store.latest_action_record('unattended-0')
-        self.assertEqual((record['operation_id'], record['status']), (original, 'absent_verified'))
         self.assertEqual(self.app.responsibility_gate.registry.open_obligations(), [])
         self.assertEqual([args['tracking_id'] for op, args in self.remote.calls if op == 'revoke'],
                          self.remote.submitted)
@@ -185,6 +188,26 @@ class UnattendedCycleTests(unittest.TestCase):
         self.assertEqual(self.remote.submitted, ['unattended-1', 'unattended-2'])
         self.assertEqual(self.store.unresolved_actions(), [])
 
+    def test_last_normal_keeps_polling_without_new_intents_until_another_key_appears(self):
+        self.platform([0], [0])
+        self.remote.preparation_failure = self.keys[0]['tracking_id']
+        self.remote.preparation_reason = 'KEY_LAST_NORMAL_RETAINED'
+        self.app.start()
+        self.wait_for_poll()
+        original = self.store.latest_action_record('unattended-0')
+        self.assertEqual(original['status'], 'not_submitted')
+        for _ in range(2):
+            self.fire_poll()
+            self.wait_for_poll()
+        self.assertEqual(self.store.latest_action_record('unattended-0'), original)
+        self.assertEqual(len([x for x, _ in self.remote.calls if x == 'revoke']), 1)
+        self.assertTrue(self.app.observing)
+        self.remote.keys.append({'name': 'New control', 'tracking_id': 'synthetic-new-control'})
+        self.remote.preparation_failure = None
+        self.fire_poll()
+        self.wait_for_poll()
+        self.assertEqual(self.remote.submitted, ['unattended-0'])
+
     def test_login_after_session_expiry_rearms_only_after_original_account_is_proven(self):
         self.platform([5], [1])
         self.app.start()
@@ -230,6 +253,23 @@ class UnattendedCycleTests(unittest.TestCase):
         self.assertEqual(self.store.read_evaluation()[0]['spent'], Decimal(8))
         self.assertFalse(self.app.observing)
         self.assertIsNone(self.app.timer)
+
+    def test_candidate_confirmation_order_survives_restart_and_partial_read(self):
+        self.platform([1, 1], [2, 2])
+        first, late = reversed(self.store.read_evaluation())
+        scope = ('synthetic-period', 'synthetic-account', 'workbook-1')
+        rank = self.store.candidate_order([first, late], [first], scope=scope)
+        self.assertEqual(rank, {first['tracking_id']: 1})
+        reopened = DataStore(self.folder)
+        missing = dict(first, status='incomplete', complete=False)
+        self.assertEqual(reopened.candidate_order([missing, late], [late], scope=scope),
+                         {late['tracking_id']: 2})
+        ranks = reopened.candidate_order([late, first], [late, first], scope=scope)
+        queue = self.app.candidate_queue
+        queue.sync([late, first], scope=scope, now=1, ranks=ranks)
+        self.assertEqual(queue.select(now=1)['tracking_id'], first['tracking_id'])
+        self.assertEqual(reopened.candidate_order([late, first], [late, first], scope=('new-period',)),
+                         dict.fromkeys([first['tracking_id'], late['tracking_id']], 1))
 
     def test_cancelled_folder_and_new_list_dialog_preserve_current_wait(self):
         self.platform([9], [1])

@@ -327,16 +327,18 @@ class ResponsibilityWorkflowTests(unittest.TestCase):
     def test_forced_other_ledger_blocks_after_owner_exit_then_resumes_after_original_absence(self):
         self.cross_ledger('force')
 
-    def test_scoped_unknown_does_not_hold_a_different_target_in_another_ledger(self):
+    def test_account_pending_keeps_other_ledger_observing_without_deleting(self):
         original = self.create_unknown(legacy=False)
         other = self.open('Y', outcome='success')
         other.launch('automatic')
-        other.finish_or_block()
-        self.assertEqual(other.browser.sends, 1)
-        self.assertEqual(other.browser.consumptions, 1)
-        self.assertEqual(other.app.store.latest_action(self.targets[1]), 'absent_verified')
+        other.until(lambda: other.app.observing and other.app.timer is not None)
+        self.assertEqual(other.browser.sends, 0)
+        self.assertIsNone(other.app.store.latest_action(self.targets[1]))
+        self.assertIn('collect', other.browser.calls)
+        self.assertIn(str(self.stores[0].folder), other.app.status_var.get())
         other.close()
         pending = ResponsibilityRegistry(self.directory).open_obligations()
+        self.assert_y_blocked('force')
         self.assertEqual([row['receipt']['operation_id'] for row in pending], [original['operation_id']])
         recovered = self.open('X', keys=[self.keys[2]])
         recovered.verify()

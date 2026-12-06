@@ -76,6 +76,10 @@ def _workload_digest(keys, result):
     workload = {'variant': result['variant'], 'reverse': result['reverse'], 'waves': result['waves'],
                 'protected_fees': result['below_budget_controls'], 'initial_keys': [
                     {k: v for k, v in row.items() if k != 'created_at'} for row in keys]}
+    if result.get('reorder_after_write'):
+        workload['reorder_after_write'] = True
+    if result.get('delay_first'):
+        workload['delay_first'] = True
     payload = json.dumps(workload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
     return sha256(payload).hexdigest()
 
@@ -83,6 +87,7 @@ def _workload_digest(keys, result):
 def _metrics(folder, result):
     truth = json.loads((folder / 'backend-truth.json').read_text(encoding='utf-8'))
     counts = Counter(e['kind'] for e in truth['events'])
+    inventory_reads = Counter(e['source'] for e in truth['events'] if e['kind'] == 'identity_read')
     attempts, decisions, latency = Counter(), Counter(), Counter()
     with (folder / 'model-trace.jsonl').open(encoding='utf-8') as trace:
         for line in trace:
@@ -96,7 +101,11 @@ def _metrics(folder, result):
             'workload_sha256': _workload_digest(truth['initial_keys'], result),
             'crossed_to_last_verified_seconds': result.get('last_verified_seconds'),
             'cost_reads': counts['cost_read'], 'inventory_reads': counts['identity_read'],
+            'browser_inventory_reads': inventory_reads['browser'],
+            'independent_http_inventory_reads': inventory_reads['api-context'],
+            'inventory_receipts_reused': result.get('model_actions', {}).get('verified_inventory_reused', 0),
             'actual_posts': counts['post_arrival'], 'deletions': counts['delete_applied'],
+            'posts_while_unknown': result.get('posts_while_unknown'),
             'real_requests': result.get('real_requests'), 'inference_attempts': dict(attempts),
             'model_decisions': dict(decisions), 'model_decision_wall_seconds': {
                 phase: round(seconds, 3) for phase, seconds in latency.items()}}
@@ -110,6 +119,12 @@ def main(argv=None):
     parser.add_argument('--size', type=int, required=True, choices=(2, 10, 30, 100))
     parser.add_argument('--seed', type=int, help='Reuse the decimal fixture_seed from a previous run')
     parser.add_argument('--reverse', action='store_true')
+    parser.add_argument('--all-targets', action='store_true')
+    parser.add_argument('--fresh-inventory', action='store_true')
+    parser.add_argument('--reorder', action='store_true')
+    parser.add_argument('--delay-first', action='store_true')
+    parser.add_argument('--layout', choices=('direct', 'multi_select', 'heldout_review'))
+    parser.add_argument('--deadline', type=int, help='Maximum threshold-to-last-verification seconds')
     args = parser.parse_args(argv)
     exe = args.executable.resolve(strict=True)
     folder = args.data_dir.absolute()
@@ -122,6 +137,16 @@ def main(argv=None):
         command.extend(['--batch-seed', str(args.seed)])
     if args.reverse:
         command.append('--batch-reverse')
+    if args.all_targets:
+        command.append('--batch-all-targets')
+    if args.fresh_inventory:
+        command.append('--batch-fresh-inventory')
+    if args.reorder:
+        command.append('--batch-reorder')
+    if args.delay_first:
+        command.append('--batch-delay-first')
+    if args.layout:
+        command.extend(['--batch-layout', args.layout])
     sha = _digest(exe)
     measurements = _measure_process(command)
     report = {'executable_sha256': sha, **measurements, 'passed': False}
@@ -134,8 +159,17 @@ def main(argv=None):
                                 and result.get('passed') is True and result.get('frozen_executable') is True
                                 and result.get('exe_sha256') == sha and result.get('cleanup_passed') is True
                                 and type(result.get('real_requests')) is int and result['real_requests'] == 0
-                                and report['actual_posts'] == report['deletions'] == report['batch_size'] == args.size
+                                and report['batch_size'] == args.size
+                                and report['actual_posts'] == report['deletions'] == args.size - int(args.all_targets)
                                 and result['reverse'] is args.reverse
+                                and bool(result.get('all_targets')) is args.all_targets
+                                and bool(result.get('retained_tracking_id')) == args.all_targets
+                                and bool(result.get('reorder_after_write')) == args.reorder
+                                and bool(result.get('delay_first')) == args.delay_first
+                                and (not args.delay_first or result.get('posts_while_unknown') == 0)
+                                and result.get('reuse_inventory', True) != args.fresh_inventory
+                                and (args.layout is None or result['variant'] == args.layout)
+                                and (args.deadline is None or result['last_verified_seconds'] <= args.deadline)
                                 and (args.seed is None or args.seed == result['fixture_seed']))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             report['evidence_error'] = type(exc).__name__

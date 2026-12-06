@@ -543,9 +543,13 @@ class DataStore:
             return active
         return active | (known - bindings.keys())
 
-    def _record_account_inventory(self, db, account, seen_ids):
+    def _record_account_inventory(self, db, account, seen_ids, account_observations):
+        from .account_principal import is_principal, verify_observations
         saved_account = db.execute("SELECT value FROM meta WHERE key='account_id'").fetchone()[0]
-        if saved_account and (account != saved_account or not seen_ids.intersection(self._account_tracking_ids(db, account))):
+        if is_principal(account) or account_observations is not None:
+            verify_observations(account, account_observations)
+        if saved_account and (account != saved_account or not is_principal(account)
+                and not seen_ids.intersection(self._account_tracking_ids(db, account))):
             raise AccountMismatch('当前完整列表缺少原账户的已知对照，未更新账户绑定。')
         db.execute("INSERT OR REPLACE INTO meta VALUES ('account_inventory',?)",
                    (json.dumps({'account_id': account, 'keys': sorted(seen_ids)}),))
@@ -968,7 +972,7 @@ class DataStore:
                 raise
             raise GuardError("新账本创建未完成，原账本仍保留且未修改，请检查目录权限后重试。") from exc
 
-    def bind_keys(self, keys: list[dict], account_id: str):
+    def bind_keys(self, keys: list[dict], account_id: str, *, account_observations=None):
         config = self.load()
         account = _identifier(account_id)
         if config.account_id and account != config.account_id:
@@ -1008,7 +1012,7 @@ class DataStore:
                     raise GuardError(f"{p.name} 的 Key 已绑定其他人员，拒绝按新名字覆盖历史。")
                 if key_id not in bindings:
                     additions.append((key_id, p.name))
-            self._record_account_inventory(db, account, seen_ids)
+            self._record_account_inventory(db, account, seen_ids, account_observations)
             for key_id, name in additions:
                 db.execute("INSERT INTO bindings(tracking_id,person) VALUES (?,?)", (key_id, name))
             if not config.account_id:
@@ -1017,7 +1021,8 @@ class DataStore:
                 self._event(db, "keys_bound", {"bindings": [{"name": n, "tracking_id": k} for k, n in additions]})
         self.evaluate()
 
-    def bind_forced_target(self, keys: list[dict], account_id: str, name: str, tracking_id: str):
+    def bind_forced_target(self, keys: list[dict], account_id: str, name: str, tracking_id: str,
+                           *, account_observations=None):
         """Bind only the explicitly selected roster target, regardless of quota.
 
         The full platform list is still checked for identity ambiguity. Missing
@@ -1061,7 +1066,7 @@ class DataStore:
             existing = next(((person, active) for key, person, active in bindings if key == selected_id), None)
             if existing is not None and (existing[0] != selected_name or not existing[1]):
                 raise GuardError("选中 Key 已绑定其他人员或已退休，拒绝覆盖既有身份。")
-            self._record_account_inventory(db, account, seen_ids)
+            self._record_account_inventory(db, account, seen_ids, account_observations)
             additions = []
             if existing is None:
                 db.execute("INSERT INTO bindings(tracking_id,person) VALUES (?,?)", (selected_id, selected_name))
@@ -1249,6 +1254,31 @@ class DataStore:
         with self._connect() as db:
             db.execute("INSERT OR REPLACE INTO meta VALUES ('last_fee_read_at',?)",
                        (instant.isoformat(timespec='seconds'),))
+
+    def candidate_order(self, rows, targets, *, scope):
+        """Keep only the order of confirmation batches. It confers no eligibility."""
+        signature = sha256(json.dumps(scope, default=str).encode()).hexdigest()
+        current = {r['tracking_id'] for r in targets}
+        # A partial fee snapshot or an unresolved original operation must not
+        # erase a continuously waiting target's place across a restart.
+        retained = {r['tracking_id'] for r in rows if r.get('tracking_id')
+                    and r['status'] not in {'retired', 'skipped', 'unassigned'}
+                    and (r['status'] == 'triggered' or not r.get('complete'))}
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            saved = db.execute("SELECT value FROM meta WHERE key='auto_candidate_order'").fetchone()
+            try:
+                state = json.loads(saved[0]) if saved else {}
+                prior = state.get('order', {}) if state.get('scope') == signature else {}
+                ranks = {k: v for k, v in prior.items() if k in retained and type(v) is int and v > 0}
+            except (AttributeError, TypeError, ValueError):
+                ranks = {}
+            next_rank = max(ranks.values(), default=0) + 1
+            ranks.update(dict.fromkeys(current - ranks.keys(), next_rank))
+            encoded = json.dumps({'scope': signature, 'order': ranks}, sort_keys=True, separators=(',', ':'))
+            if saved is None or saved[0] != encoded:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('auto_candidate_order',?)", (encoded,))
+        return {k: ranks[k] for k in current}
 
     def read_evaluation(self) -> list[dict]:
         """Read current rows for recovery; never reconcile triggers or export."""

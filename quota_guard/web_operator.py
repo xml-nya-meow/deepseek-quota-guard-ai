@@ -7,7 +7,9 @@ it never repairs a model-selected target or creates a replacement request.
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal
+from functools import partial
 import json
 import re
 import time
@@ -34,7 +36,11 @@ _READ_API_PATHS = frozenset({
 _SESSION_CHECK_PATH = '/auth-api/v0/users/auth_token/check_device'
 _STATIC_TYPES = frozenset({'script', 'stylesheet', 'image', 'font', 'media', 'manifest'})
 _FULL_ID = re.compile(r'(?<![a-zA-Z0-9_-])[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![a-zA-Z0-9_-])')
+_CONFIRMED_NAME = re.compile(
+    r'^[ \t]*(?:(?:api[ _-]*)?key[ _-]*(?:name|名称|名稱)|密钥名称|金鑰名稱|名称|名稱|name)'
+    r'[ \t]*(?:[:：][ \t]*(?:\n[ \t]*)?|\n[ \t]*)([^\r\n]+)$', re.IGNORECASE | re.MULTILINE)
 _REASONS = {
+    'KEY_LAST_NORMAL_RETAINED': '自动管理已保留最后一枚普通 Key。',
     'AI_OPERATOR_BLOCKED': '本地 AI 未能完成当前页面操作，管理已暂停；请查看诊断记录。',
     'AI_OPERATOR_TIMEOUT': '本地 AI 页面操作超过本轮时限，已停止继续操作。',
     'AI_OPERATOR_ACTION_LIMIT': '本地 AI 页面操作达到步骤上限，已停止继续操作。',
@@ -180,6 +186,7 @@ class OperatorRequestGate:
         self.write_completed = False
         self.model_action_started = False
         self.confirmation_conflict = False
+        self.target_row_selected = False
         self.inflight = set()
         self._write_request = None
         self._read_requests = set()
@@ -188,6 +195,7 @@ class OperatorRequestGate:
         self._popup_callback = self.close_popup
         self._failed_callback = self.request_failed
         self._download_callback = lambda download: download.cancel()
+        self.read_peer = None
 
     def activate(self, confirmation_text):
         self.model_action_started = True
@@ -198,6 +206,12 @@ class OperatorRequestGate:
         # label or preventing cancellation. An incidental request UUID is not a key.
         inventory_ids = {item.casefold() for item in self.inventory}
         target_id = self.prepared.tracking_id.casefold()
+        for match in _CONFIRMED_NAME.finditer(confirmation_text):
+            value = match.group(1).strip()
+            unquoted = value[1:-1] if (value[:1], value[-1:]) in (
+                ('"', '"'), ("'", "'"), ('“', '”'), ('「', '」')) else value
+            if self.prepared.name not in (value, unquoted):
+                self.confirmation_conflict = True
         for match in _FULL_ID.finditer(confirmation_text):
             value = match.group().casefold()
             preceding = confirmation_text[:match.start()].rstrip(' \t\n|:：#=')
@@ -213,6 +227,14 @@ class OperatorRequestGate:
 
     def request_finished(self, request):
         self.inflight.discard(request)
+
+    def check_error(self):
+        if self.violation:
+            raise WebOperatorError(self.violation, may_have_submitted=self.sent)
+        if self.response_error:
+            raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
+                                reason_code=self.response_error, retryable=self.response_retryable,
+                                retry_after=self.retry_after_seconds)
 
     def _reject(self, route, reason, *, fatal=True, empty=False):
         self.last_rejection = reason
@@ -290,7 +312,7 @@ class OperatorRequestGate:
             if actual != expected_body or type(actual.get('created_at')) is not int:
                 return self._reject(route, 'AI_OPERATOR_WRITE_REJECTED')
             self.attempted = True
-            self.permit.set_prepared_inventory(self.prepared.tracking_id, self.inventory)
+            self.permit.prepare_browser_request(request, self.prepared.tracking_id, self.inventory)
             self.permit.ready.set()
             self.emit('operator_submission_waiting', phase='permit_ready')
             if not self.permit.decided.wait(_remaining(self.deadline, 20)) or not self.permit.allowed:
@@ -302,9 +324,11 @@ class OperatorRequestGate:
             self._write_request = request
             _forward_once(route,timeout_ms=int(_remaining(self.deadline,20)*1000))
             self.emit('operator_submission_dispatched', phase='may_submit', count=1)
-        except Exception:
+        except Exception as exc:
             if self.sent:
                 self.violation = 'AI_OPERATOR_RESULT_UNKNOWN'
+            elif self.attempted and getattr(exc, 'reason_code', None) == 'KEY_LAST_NORMAL_RETAINED':
+                self.violation = 'KEY_LAST_NORMAL_RETAINED'
             else:
                 self.violation = 'AI_OPERATOR_WRITE_REJECTED' if self.prepared else 'AI_OPERATOR_SCOPE_REJECTED'
             try:route.abort('blockedbyclient')
@@ -360,14 +384,17 @@ class OperatorRequestGate:
             self.violation = 'AI_OPERATOR_RESULT_UNKNOWN'
 
     def close_popup(self, page):
-        if page is not self.page:
+        if page is not self.page and page is not self.read_peer:
             self.violation = 'AI_OPERATOR_PAGE_CHANGED'
             try:page.close()
             except Exception:pass
 
     def __enter__(self):
         _install_write_boundary(self.page.context)
-        self.page.context.route('**/*', self._callback)
+        # A paired READ owns just this page. The context boundary still rejects
+        # unexpected fee/write requests from idle pages, popups and late retries.
+        self.route_owner = self.page if self.read_peer is not None else self.page.context
+        self.route_owner.route('**/*', self._callback)
         self.page.on('response', self._response_callback)
         self.page.on('request', self.request_started)
         self.page.on('requestfinished', self.request_finished)
@@ -377,7 +404,7 @@ class OperatorRequestGate:
         return self
 
     def __exit__(self, *_):
-        self.page.context.unroute('**/*', self._callback)
+        self.route_owner.unroute('**/*', self._callback)
         self.page.remove_listener('response', self._response_callback)
         self.page.remove_listener('request', self.request_started)
         self.page.remove_listener('requestfinished', self.request_finished)
@@ -442,7 +469,7 @@ _OBSERVE_JS = r"""(includeTables = false) => {
       if (visible(el) && !secretCell(el) && !el.closest('script,style,[hidden],[data-sensitive],[aria-hidden=true]'))
         parts.push(part.textContent);
     }
-    snapshot.confirmation_text = scrub(parts.join(' '));
+    snapshot.confirmation_text = scrub(parts.map(p => p.trim()).filter(Boolean).join('\n'));
   }
   // Even two adjacent rows can offer indistinguishable actions. Retain the
   // Tracking ID column and original element references irrespective of length.
@@ -470,6 +497,9 @@ _OBSERVE_JS = r"""(includeTables = false) => {
       .filter(el => visible(el) && !el.closest(hidden) && el.closest('table') === table)
       .flatMap(el => [el.getAttribute('title'), el.getAttribute('aria-label')]);
     const ids = labels.join(' ').match(/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/gi) || [];
+    const shortened = shown.match(/^([a-f0-9-]+)\s*(?:…|\.{3})\s*([a-f0-9-]+)$/i);
+    if (shortened && ids.some(id => !id.toLowerCase().startsWith(shortened[1].toLowerCase())
+                                     || !id.toLowerCase().endsWith(shortened[2].toLowerCase()))) return shown;
     return [shown, ...[...new Set(ids)].filter(id => !shown.includes(id))].filter(Boolean).join(' ');
   };
   const elements = window.__quotaOperatorNodes;
@@ -510,6 +540,41 @@ _OBSERVE_JS = r"""(includeTables = false) => {
   });
   snapshot.table_layout = {page_text:publicText(modal || main), tables, outside_contexts:outsideContexts};
   return snapshot;
+}"""
+
+
+_QUEUE_DELETE_CLICK = r"""(el, proof) => {
+    function permitted() {
+        if (!el.isConnected || !el.getClientRects().length || el.disabled) return false;
+        const state = (""" + _OBSERVE_JS + r""")(true);
+        const idx = window.__quotaOperatorNodes.indexOf(el);
+        if (idx < 0 || JSON.stringify(state.nodes[idx]) !== JSON.stringify(proof.node)) return false;
+        if (proof.modal !== null) return state.confirmation_text === proof.modal && proof.selected;
+        if (state.confirmation_text !== undefined) return false;
+        let selected = false, matchingNames = 0, matchingIds = 0, recognized = 0;
+        for (const table of state.table_layout?.tables || []) {
+            const columns = (table.headers.at(-1) || []).map(h => h.trim().toLowerCase());
+            const names = columns.flatMap((v,i) => ['name','key name','名称','名稱'].includes(v) ? [i] : []);
+            const ids = columns.flatMap((v,i) => v === 'tracking id' ? [i] : []);
+            if (names.length !== 1 || ids.length !== 1) continue;
+            recognized++;
+            for (const row of table.rows) {
+                const name = row.cells[names[0]];
+                const full = new Set((row.cells[ids[0]] || '').match(
+                    /(?<![\w-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])/gi) || []);
+                if (name === proof.name) matchingNames++;
+                if (full.has(proof.id)) matchingIds++;
+                if (name === proof.name && full.size === 1 && full.has(proof.id)
+                        && row.control_indices.includes(idx)) selected = true;
+            }
+        }
+        return recognized === 1 && matchingNames === 1 && matchingIds === 1 && selected;
+    }
+    if (!permitted()) return false;
+    // A table may replace/rebind the very same element before the native dialog
+    // task runs. Repeat the proof in that JS task, immediately before the click.
+    setTimeout(() => { if (permitted()) el.click(); }, 0);
+    return true;
 }"""
 
 
@@ -722,12 +787,15 @@ class WebOperator:
         self.last_action = {'status':'idle'}
         self.history = []
         self.used_batch = False
+        self._delete_gate = None
         self._dialog_callback = self._on_dialog
         self._navigation_callback = self._on_navigation
 
     def _on_navigation(self, frame):
         if frame == self.page.main_frame:
             self.epoch += 1
+            if self._delete_gate is not None:
+                self._delete_gate.target_row_selected = False
             self._clear_nodes()
 
     def _clear_nodes(self):
@@ -800,7 +868,11 @@ class WebOperator:
                 raise WebOperatorError('AI_OPERATOR_STALE_REFERENCE')
             dialog = self.dialog
             if args['action'] == 'accept':
+                if self._delete_gate is not None and not self._delete_gate.target_row_selected:
+                    raise WebOperatorError('AI_OPERATOR_SCOPE_REJECTED')
                 activate(observation['dialog']['message'])
+                if self._delete_gate is not None and self._delete_gate.confirmation_conflict:
+                    raise WebOperatorError('AI_OPERATOR_WRITE_REJECTED')
                 dialog.accept(args.get('text'))
             else:dialog.dismiss()
             self.dialog = self.dialog_ref = None
@@ -838,7 +910,20 @@ class WebOperator:
             # Queue one click, so native confirm() can be observed and accepted
             # only by a subsequent model action instead of blocking click().
             activate(fresh.get('confirmation_text'))
-            element.evaluate('(el)=>{setTimeout(()=>{if(el.isConnected)el.click()},0)}')
+            gate = self._delete_gate
+            if gate is None:
+                element.evaluate('(el)=>{setTimeout(()=>{if(el.isConnected)el.click()},0)}')
+            else:
+                if gate.confirmation_conflict and node['text'].strip().casefold() not in ('cancel','取消','关闭','關閉'):
+                    raise WebOperatorError('AI_OPERATOR_WRITE_REJECTED')
+                modal = fresh.get('confirmation_text')
+                queued = element.evaluate(_QUEUE_DELETE_CLICK, {'node':fresh['nodes'][index],
+                    'id':gate.prepared.tracking_id, 'name':gate.prepared.name, 'modal':modal,
+                    'selected':gate.target_row_selected})
+                if not queued:
+                    raise WebOperatorError('AI_OPERATOR_SCOPE_REJECTED')
+                if modal is None:
+                    gate.target_row_selected = True
         elif args['action'] == 'scroll':
             before = element.bounding_box() if observation.get('batch_selection') else None
             element.scroll_into_view_if_needed(timeout=timeout)
@@ -875,6 +960,19 @@ class WebOperator:
             self.page.wait_for_timeout(min(100,int(_remaining(ready_deadline)*1000)))
 
     def run(self, task, gate, *, path, deadline, candidate_ids=()):
+        steps = self._steps(task, gate, path=path, deadline=deadline, candidate_ids=candidate_ids)
+        answer = None
+        try:
+            while True:
+                decision = steps.send(answer)
+                answer = decision() if decision is not None else None
+        except StopIteration as done:
+            return done.value
+        finally:
+            steps.close()
+
+    def _steps(self, task, gate, *, path, deadline, candidate_ids=()):
+        self._delete_gate = gate if isinstance(gate.prepared, DeleteTarget) else None
         self.page.on('dialog',self._dialog_callback)
         self.page.on('framenavigated',self._navigation_callback)
         self.history = []
@@ -906,12 +1004,8 @@ class WebOperator:
                 for step in range(MAX_ACTIONS):
                     _remaining(deadline)
                     self.page.wait_for_timeout(50)
-                    if gate.violation:raise WebOperatorError(gate.violation,may_have_submitted=gate.sent)
+                    gate.check_error()
                     if gate.response is not None:return complete(gate.response)
-                    if gate.response_error:
-                        raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
-                                            reason_code=gate.response_error, retryable=gate.response_retryable,
-                                            retry_after=gate.retry_after_seconds)
                     if gate.sent:
                         # Never infer again or repeat a click after possible
                         # dispatch. Pump only response/failed events until the
@@ -922,11 +1016,8 @@ class WebOperator:
                             if gate.violation:raise WebOperatorError(gate.violation,may_have_submitted=True)
                         return complete({'submitted':True})
                     observation = self._wait_ready(gate,deadline,include_tables=include_tables)
+                    gate.check_error()
                     if gate.response is not None:return complete(gate.response)
-                    if gate.response_error:
-                        raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
-                                            reason_code=gate.response_error, retryable=gate.response_retryable,
-                                            retry_after=gate.retry_after_seconds)
                     self.stage('本地 4B 正在操作读取' if task['kind']=='READ' else '本地 4B 正在操作删除确认')
                     if offer_recovery and not reopened and self.page.url == BASE + '/usage' and not observation['dialog']:
                         observation['can_reopen_fee_page'] = True
@@ -984,7 +1075,9 @@ class WebOperator:
                         next_checkbox = None
                     reused = action is not None
                     if not reused:
-                        action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
+                        action = yield partial(self.runtime.decide, task, model_view, list(self.history), deadline=deadline)
+                        if gate.violation:
+                            raise WebOperatorError(gate.violation, may_have_submitted=gate.sent)
                     _remaining(deadline)
                     intent = action.get('arguments',{}).get('action',action.get('tool'))
                     intent = intent if intent in {'click','scroll','type','select','accept','dismiss',
@@ -1055,6 +1148,8 @@ class WebOperator:
                                                  layout_step.encode(action))
                     self.history.append({'action':action,'result':result,'phase':task['kind'],
                                          'observed_control':control,'poll_status':result.get('status')})
+                    if gate.read_peer is not None:
+                        yield None  # dispatch the other page while this page's request settles
                 raise WebOperatorError('AI_OPERATOR_ACTION_LIMIT',may_have_submitted=gate.sent)
         except WebOperatorError as exc:
             if gate.sent:raise WebOperatorError('AI_OPERATOR_RESULT_UNKNOWN',may_have_submitted=True) from None
@@ -1072,9 +1167,23 @@ class WebOperator:
                 try:self.dialog.dismiss()
                 except Exception:pass
             self.dialog = self.dialog_ref = None
+            self._delete_gate = None
             self._clear_nodes()
 
     def read_cost(self,start_date,end_date,tracking_ids,*,deadline=None,candidate_ids=()):
+        task, gate = self._read_task(start_date, end_date, tracking_ids, deadline)
+        if candidate_ids:
+            candidates = normalize_cost_scope(candidate_ids)
+            if (len(task['target_ids']) != 1 or task['target_ids'][0] not in candidates
+                    or len(candidates) > MAX_ADAPTIVE_KEYS):
+                raise WebOperatorError('AI_OPERATOR_SCOPE_REJECTED')
+            try:
+                return self.run(task,gate,path='/usage',deadline=gate.deadline,candidate_ids=candidates)
+            finally:
+                self.used_batch = gate.batch_read
+        return self.run(task,gate,path='/usage',deadline=gate.deadline)
+
+    def _read_task(self, start_date, end_date, tracking_ids, deadline):
         ids=normalize_cost_scope(tracking_ids)
         deadline=min(deadline or float('inf'),time.monotonic()+STAGE_SECONDS)
         url=cost_url(start_date,end_date,tracking_ids=ids)
@@ -1084,15 +1193,7 @@ class WebOperator:
                  'Use the page controls to choose the requested keys and dates, then apply or refresh. '
                  'Do not read other keys. Do not delete, create or rename anything.'}
         gate=OperatorRequestGate(self.page,expected_cost=url,deadline=deadline,emit=self.emit)
-        if candidate_ids:
-            candidates = normalize_cost_scope(candidate_ids)
-            if len(ids) != 1 or ids[0] not in candidates or len(candidates) > MAX_ADAPTIVE_KEYS:
-                raise WebOperatorError('AI_OPERATOR_SCOPE_REJECTED')
-            try:
-                return self.run(task,gate,path='/usage',deadline=deadline,candidate_ids=candidates)
-            finally:
-                self.used_batch = gate.batch_read
-        return self.run(task,gate,path='/usage',deadline=deadline)
+        return task, gate
 
     def delete(self,prepared,permit,inventory,*,deadline=None):
         deadline=min(deadline or float('inf'),time.monotonic()+STAGE_SECONDS)
@@ -1111,9 +1212,18 @@ class AIConsoleCostReader:
         self.emit=emit;self.stage=stage;self.deadline=deadline
         self._prepared_scope = frozenset()
         self._prefer_single = False
+        self._direct_read = False
+        self._second_page = None
 
     def clear(self):
         self._prepared_scope = frozenset()
+        self._direct_read = False
+        if self._second_page is not None:
+            try:
+                self._second_page.close()
+            except PlaywrightError:
+                pass
+            self._second_page = None
 
     def prepare(self,page,*,tracking_ids=None):
         self.clear()
@@ -1139,11 +1249,87 @@ class AIConsoleCostReader:
             return self.read(start_date, end_date, tracking_ids=tracking_ids[:1])
         operator = WebOperator(self.page, self.runtime, emit=self.emit, stage=self.stage)
         try:
-            return operator.read_cost(start_date, end_date, tracking_ids[:1],
-                                      deadline=self.deadline, candidate_ids=tracking_ids)
+            result = operator.read_cost(start_date, end_date, tracking_ids[:1],
+                                        deadline=self.deadline, candidate_ids=tracking_ids)
+            self._direct_read = len(tracking_ids) > 1 and not operator.used_batch
+            return result
         except (WebOperatorError, OperatorError, CostReadError) as exc:
             if operator.used_batch and (not isinstance(exc, CostReadError) or exc.reason_code == 'AI_OPERATOR_UNSUPPORTED'):
                 self._prefer_single = True
             if isinstance(exc, CostReadError):
                 raise
             raise CostReadError(str(exc), reason_code=exc.reason_code, retryable=True) from None
+
+    @property
+    def can_read_pair(self):
+        return self._direct_read
+
+    def read_pair(self, windows):
+        """Two explicit single-row reads. Chromium stays on the calling owner.
+
+        Only the local model sees concurrent work, and only as public snapshots.
+        A caller either obtains both scoped receipts or sees the original error.
+        """
+        if (len(windows) != 2 or not self.can_read_pair
+                or len({key for _, _, key in windows}) != 2
+                or any(key not in self._prepared_scope for _, _, key in windows)):
+            raise CostReadError('双页读取目标超出当前已核验范围。', reason_code='INVALID_KEY_SCOPE')
+        if self._second_page is None or self._second_page.is_closed():
+            self._second_page = self.context.new_page()
+        pages = (self.page, self._second_page)
+        gates = []
+        generators = []
+        observed = []
+        answers = {}
+        futures = {}
+        # Even on a one-slot CPU, navigation and fee responses on one page can
+        # make progress while the other is waiting for its model decision.
+        pool = ThreadPoolExecutor(max_workers=getattr(self.runtime, 'parallel_slots', 1),
+                                  thread_name_prefix='fee-layout')
+        try:
+            for index, (start, end, key) in enumerate(windows):
+                operator = WebOperator(pages[index], self.runtime, emit=self.emit, stage=self.stage)
+                task, gate = operator._read_task(start, end, [key], self.deadline)
+                gate.read_peer = pages[1-index]
+                gates.append(gate)
+                generators.append(operator._steps(task, gate, path='/usage', deadline=gate.deadline))
+                observed.append(None)
+            while len(answers) < 2:
+                for index, steps in enumerate(generators):
+                    for gate in gates:
+                        gate.check_error()
+                    if index in answers:
+                        continue
+                    future = futures.get(index)
+                    if future is not None and not future.done():
+                        continue
+                    answer = futures.pop(index).result() if future is not None else None
+                    if observed[index] is None:
+                        observed[index] = (time.time(), time.monotonic())
+                    try:
+                        decision = steps.send(answer)
+                    except StopIteration as done:
+                        answers[index] = (*done.value, observed[index])
+                    else:
+                        if decision is not None:
+                            futures[index] = pool.submit(decision)
+                if futures and len(futures) + len(answers) == 2:
+                    # Chromium can still deliver scope violations or finish
+                    # network I/O while local inference is in progress.
+                    self.page.wait_for_timeout(10)
+                    wait(futures.values(), timeout=.025, return_when=FIRST_COMPLETED)
+            return [answers[0], answers[1]]
+        except (WebOperatorError, OperatorError) as exc:
+            raise CostReadError(str(exc), reason_code=exc.reason_code, retryable=True) from None
+        finally:
+            for steps in generators:
+                steps.close()
+            pool.shutdown(wait=True, cancel_futures=True)
+            if len(answers) != 2:
+                self._direct_read = False
+                if self._second_page is not None:
+                    try:
+                        self._second_page.close()
+                    except PlaywrightError:
+                        pass
+                    self._second_page = None

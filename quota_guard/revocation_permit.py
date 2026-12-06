@@ -63,7 +63,9 @@ PREPARATION_REASONS = {
     'KEY_DIAGNOSTIC_FAILED': '管理准备诊断记录未完成。',
     'KEY_LIST_READ_FAILED': '未能核验完整平台 Key 列表。',
     'KEY_ACCOUNT_CHANGED': '账户或目标 Key 列表与已有绑定不一致。',
-    'KEY_LAST_TARGET': '缺少另一枚已知 Key，无法独立核实撤销结果。',
+    'KEY_TARGET_NAME_AMBIGUOUS': '当前平台列表有多个同名 Key，无法唯一绑定选中的名称。',
+    'KEY_LAST_TARGET': '当前是最后一枚 Key，平台未提供可独立核验的账号主体；已保留该 Key。',
+    'KEY_LAST_NORMAL_RETAINED': '自动管理已保留最后一枚普通 Key。DSH 与未知类型不计入普通 Key 数量。',
     'KEY_TARGET_READ_FAILED': 'HTTP 目标信息未通过完整列表和字段校验。',
     'KEY_ACCOUNT_RECHECK_FAILED': '发送前再次核验账户与 Key 列表失败。',
 }
@@ -133,7 +135,10 @@ expiry. Code must use ``consume_for_click`` rather than treat that flag as a
 current authorization. This preserves the audit obligation after approval.
 The historical method name also gates the native HTTP submission.
 """
-    def __init__(self, *, ttl_seconds=MAX_GRANT_SECONDS, target_tracking_id=None):
+    def __init__(self, *, ttl_seconds=MAX_GRANT_SECONDS, target_tracking_id=None, purpose='automatic'):
+        if purpose not in ('automatic', 'forced'):
+            raise GuardError('撤销意图无效。')
+        self._purpose = purpose
         if (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float))
                 or not math.isfinite(ttl_seconds) or not 0 < ttl_seconds <= MAX_GRANT_SECONDS):
             raise ValueError('撤销许可期限必须大于零且不超过五秒。')
@@ -147,12 +152,26 @@ The historical method name also gates the native HTTP submission.
         self._consumed = False
         self._prepared_inventory = None
         self._target_tracking_id = target_tracking_id
+        self._request_verifier = None
+
+    @property
+    def purpose(self):
+        return self._purpose
 
     @property
     def target_tracking_id(self):
         return self._target_tracking_id
 
-    def set_prepared_inventory(self, target_tracking_id, known_tracking_ids):
+    def require_request_check(self, verify):
+        if self._request_verifier is not None or not callable(verify):
+            raise GuardError('本次操作的提交前核验方式无效。')
+        self._request_verifier = verify
+
+    def prepare_browser_request(self, request, target_tracking_id, known_tracking_ids):
+        subject = self._request_verifier(request) if self._request_verifier is not None else None
+        self.set_prepared_inventory(target_tracking_id, known_tracking_ids, account_principal=subject)
+
+    def set_prepared_inventory(self, target_tracking_id, known_tracking_ids, *, account_principal=None):
         """Carry bounded public identity evidence, never an approval or credential.
 
         The browser sets this only after HTTP/DOM preparation; IPC validates it
@@ -161,15 +180,16 @@ The historical method name also gates the native HTTP submission.
         def valid(value):
             return (isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{8,200}', value)
                     and not value.lower().startswith('sk-'))
-        if (not valid(target_tracking_id)
+        from .account_principal import is_principal
+        if (not valid(target_tracking_id) or (account_principal is not None and not is_principal(account_principal))
                 or self.target_tracking_id is not None and self.target_tracking_id != target_tracking_id
                 or not isinstance(known_tracking_ids, (list, tuple, set, frozenset))
-                or not 2 <= len(known_tracking_ids) <= MAX_INVENTORY_KEYS
+                or not (1 if account_principal else 2) <= len(known_tracking_ids) <= MAX_INVENTORY_KEYS
                 or any(not valid(key) for key in known_tracking_ids)
                 or len(set(known_tracking_ids)) != len(known_tracking_ids)
                 or target_tracking_id not in known_tracking_ids):
             raise GuardError('撤销准备的身份对照证据无效，未授权提交。')
-        value = (target_tracking_id, tuple(sorted(known_tracking_ids)))
+        value = (target_tracking_id, tuple(sorted(known_tracking_ids)), account_principal)
         with self._lock:
             if self._prepared_inventory is not None and self._prepared_inventory != value:
                 raise GuardError('同一撤销准备的对照证据发生变化，未授权提交。')
@@ -180,7 +200,10 @@ The historical method name also gates the native HTTP submission.
             value = self._prepared_inventory
             if value is None or value[0] != target_tracking_id:
                 raise GuardError('缺少本次目标已核验的恢复对照证据，未授权提交。')
-            return {'target_tracking_id': value[0], 'known_tracking_ids': list(value[1])}
+            result = {'target_tracking_id': value[0], 'known_tracking_ids': list(value[1])}
+            if value[2]:
+                result['account_principal'] = value[2]
+            return result
 
     @property
     def allowed(self):

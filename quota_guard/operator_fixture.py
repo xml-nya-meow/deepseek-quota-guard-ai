@@ -97,7 +97,10 @@ function managementMenu(key){
     panel.append(remove);
     return [toggle,panel];
 }
-async function load(){main.setAttribute('aria-busy','true');main.dataset.loadState='loading';let r=await fetch('__LIST__',{headers});let data=await r.json();let keys=data.data.biz_data.api_keys;tbody.replaceChildren();
+async function load(){main.setAttribute('aria-busy','true');main.dataset.loadState='loading';
+if(config.subject){await Promise.all(['/auth-api/v0/users/current','/api/v0/users/get_user_summary'].map(async path=>(await fetch(path,{headers,cache:'no-store'})).json()))}
+let r=await fetch('__LIST__',{headers});let data=await r.json();let keys=data.data.biz_data.api_keys;tbody.replaceChildren();
+if(!keys.length){const empty=document.createElement('tr'),cell=text('td','No API keys');cell.colSpan=6;empty.append(cell);tbody.append(empty)}
 if(multiple){selected.clear();updateSelection()}
 for(const key of keys){let tr=document.createElement('tr');tr.append(text('td',key.name));let identity=text('td',key.tracking_id);identity.title=key.tracking_id;tr.append(identity);tr.append(text('td',key.key_type==='DSH'?'Harness managed':key.sensitive_id));tr.append(text('td',new Date(key.created_at*1000).toISOString().slice(0,10)));tr.append(text('td','-'));let cell=document.createElement('td');
 if(isUsage){cell.append(multiple?selectKey(key):button('Read cost',()=>readCost([key.tracking_id])))}
@@ -119,8 +122,9 @@ def synthetic_mask(tracking_id):
 
 class OfflinePlatform:
     def __init__(self,seed=4100,variant='direct',*,cost='1.25',age_days=0,fault='none',similar_ids=False,
-                 names=('Synthetic target','Independent control')):
+                 names=('Synthetic target','Independent control'), account_subject=None):
         self.seed,self.variant,self.cost,self.fault=seed,variant,cost,fault
+        self.account_subject = account_subject
         self.today=datetime.now(TZ).date().isoformat()
         created=int((datetime.now(TZ)-timedelta(days=age_days)).replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
         rng=random.Random(seed)
@@ -140,14 +144,20 @@ class OfflinePlatform:
     def handle(self,method,path,body=b'',source='browser'):
         parsed=urlsplit(path)
         if method=='GET' and parsed.path in ('/api_keys','/usage'):
-            config=json.dumps({'today':self.today,'variant':self.variant})
+            config=json.dumps({'today':self.today,'variant':self.variant,'subject':bool(self.account_subject)})
             html=HTML.replace('__CONFIG__',config).replace('__COST__',COST).replace('__EDIT__',EDIT).replace('__LIST__',LIST)
             self.event('page',path=parsed.path,source=source)
             return 200,'text/html; charset=utf-8',html.encode()
+        if method=='GET' and parsed.path in ('/auth-api/v0/users/current','/api/v0/users/get_user_summary'):
+            if not self.account_subject:
+                return 404,'application/json',b'{}'
+            self.event('principal_read', source=source, path=parsed.path)
+            return 200,'application/json',json.dumps(envelope({'account_id':self.account_subject})).encode()
         if method=='GET' and parsed.path==LIST:
             with self.lock:
                 self.event('identity_read',source=source,ids=[key['tracking_id'] for key in self.keys])
-                return 200,'application/json',json.dumps(envelope({'api_keys':self.keys,'key_quota':{'total':{'used':len(self.keys)-1,'limit':300}}})).encode()
+                used=sum(key['key_type']=='NORMAL' for key in self.keys)
+                return 200,'application/json',json.dumps(envelope({'api_keys':self.keys,'key_quota':{'total':{'used':used,'limit':300}}})).encode()
         if method=='GET' and parsed.path==COST:
             q=parse_qs(parsed.query);ids=q.get('api_key_tracking_id',[])
             with self.lock:
@@ -167,10 +177,16 @@ class OfflinePlatform:
                 expected={'action':'delete','name':None,'redacted_key':target['sensitive_id'],'created_at':target['created_at'],'tracking_id':target['tracking_id']} if target else None
                 if parsed.path!=EDIT or payload!=expected or target['key_type']!='NORMAL':return 400,'application/json',b'{}'
                 self.event('write_received',target_id=target['tracking_id'])
-                self.keys.remove(target);self.event('delete_applied',target_id=target['tracking_id'])
+                if not self.apply_deletion(target):
+                    return None,None,None
             if self.fault=='response_drop':return None,None,None
             return 200,'application/json',json.dumps(envelope({})).encode()
         return 404,'application/json',b'{}'
+
+    def apply_deletion(self, target):
+        self.keys.remove(target)
+        self.event('delete_applied', target_id=target['tracking_id'])
+        return True
 
     def start(self):
         owner=self
@@ -181,7 +197,7 @@ class OfflinePlatform:
                 if not 0<=count<=1000000:self.send_error(413);return
                 status,media,body=owner.handle(self.command,self.path,self.rfile.read(count),self.headers.get('X-Offline-Source','browser'))
                 if status is None:self.close_connection=True;self.connection.shutdown(2);return
-                self.send_response(status);self.send_header('Content-Type',media);self.send_header('Content-Length',str(len(body)));self.end_headers()
+                self.send_response(status);self.send_header('Content-Type',media);self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.end_headers()
                 try:self.wfile.write(body)
                 except OSError:pass
             do_GET=process;do_POST=process
@@ -229,5 +245,5 @@ class OfflineContext:
         try:
             response=self.request.fetch(request.url,method=request.method,body=request.post_data_buffer,source='browser')
             media=response.headers.get('content-type','application/json')
-            route.fulfill(status=response.status,content_type=media,body=response.body())
+            route.fulfill(status=response.status,content_type=media,headers={'Cache-Control':'no-store'},body=response.body())
         except Exception:route.abort('failed')

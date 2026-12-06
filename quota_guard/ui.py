@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -21,6 +22,8 @@ from typing import Callable
 from uuid import uuid4
 
 from . import __version__
+from .account_principal import is_principal
+from .recovery_evidence import prepared_evidence
 from .core import (AccountMismatch, DataStore, GuardError, Person, SnapshotApplyError,
                    clean_name, eligible_for_automatic_action, money, validate_key_periods)
 from .fee_review import FeeReviewData, amount_text
@@ -38,6 +41,8 @@ from .appearance import (THEME_MODES, load_theme_mode, save_theme_mode,
                          resolve_theme, apply_theme)
 from .window_layout import ScrollableContent, fit_window
 from .scheduler import CandidateQueue
+from .responsibility_gate import account_hold_message, target_hash
+from .responsibility_registry import RegistryError, account_scope_for
 from .operator_status import AI_COLLECTION_LABELS, OperatorCollectionError
 
 TZ = timezone(timedelta(hours=8))
@@ -256,10 +261,13 @@ class App:
         self.retry_collection = True
         self.read_retry_seconds = 0
         self.server_retry_until = 0
+        self.retry_jitter_seconds = 0
         self.awaiting_login = False
         self.verified_this_cycle = set()
         self.deferred_targets = set()
+        self.retained_normal = None
         self.recovery_operation = None
+        self.reconcile_next = True
         self.recovery_streaks = {}
         self.last_fee_read_at = ''
         self.management_context = None
@@ -504,6 +512,8 @@ class App:
             self.poll_wait_started = time.monotonic()
         delay = self.read_retry_seconds or self.poll_interval_seconds
         due = max(self.poll_wait_started + delay, self.server_retry_until)
+        if self.read_retry_seconds:
+            due += self.retry_jitter_seconds
         delay_ms = max(0, int((due - time.monotonic()) * 1000 + .999))
         timer_generation = self.poll_timer_generation
         management_generation = self.management_generation
@@ -526,6 +536,9 @@ class App:
             delay = max(delay, retry_after)
             self.server_retry_until = max(self.server_retry_until, time.monotonic() + retry_after)
         self.read_retry_seconds = delay
+        # A shared outage can wake several managers at once. Sample once per
+        # failure so rearming the Tk timer cannot keep pushing its due time out.
+        self.retry_jitter_seconds = random.uniform(0, min(2, delay / 10))
 
     def _recovery_failure(self, stage, code):
         """Count consecutive failures within this run without logging account or target data."""
@@ -2022,7 +2035,8 @@ class App:
             self._claim_targets(result['keys'])
             self._collection_trace('collection_targets_claimed', operation_id, 'target_lock_acquisition')
             state['stage'] = 'binding_verification'
-            self.store.bind_keys(result["keys"], account_id=result["account_id"])
+            observations = {k: result[k] for k in ('account_observations',) if k in result}
+            self.store.bind_keys(result["keys"], account_id=result["account_id"], **observations)
             if 'requested_tracking_ids' in result:
                 expected = {item['tracking_id'] for item in self.store.active_bindings()
                             if item['name'] in managed_names}
@@ -2245,10 +2259,6 @@ class App:
             self._start_blocked('collection', 'COLLECTION_NOT_CURRENT',
                 '请先点击“立即读取费用”；读取已过期、跨日或配置已变化时需要重新核验。')
             return
-        if any(not action.get('read_only') for action in self.store.unresolved_actions()):
-            self._start_blocked('local_responsibility', 'UNRESOLVED_ACTION',
-                '请先选中“上次操作待核实”的人员，点击“核实平台状态”。')
-            return
         try:
             self._claim_targets(self.last_keys)
         except GuardError as exc:
@@ -2258,7 +2268,7 @@ class App:
             return
         try:
             self.responsibility_gate.reconcile(self.store)
-            self.responsibility_gate.check(self.store)
+            self.responsibility_gate.deletion_status(self.store, account_scope=account_scope_for(self.config.account_id))
         except GuardError as exc:
             from .responsibility_registry import RegistryError
             reason = exc.reason_code if isinstance(exc, RegistryError) else 'RESPONSIBILITY_CHECK_FAILED'
@@ -2280,7 +2290,7 @@ class App:
             f'纳入管理 {managed} 人，跳过 {skipped} 行。费用待补全 {incomplete} 人，当前达线待程序复核 {candidates} 人。\n'
             + self.fee_review.data.budget_text + '\n\n本次开启后，达到个人额度或公共额度（含 0 元）时，将自动永久撤销对应 Key，无需逐枚人工审批。-1 和表格外的 Key 不参与。\n'
             '撤销不可恢复；账单延迟与在途请求可能导致超支。读取中断后会自动复查；需要登录时请登录原账户。'
-            '撤销提交结果不明时只核实原操作，确认缺席后再处理下一枚。人员表修改后需要重新启动。' + fees_note + '\n\n启动本次全自动管理？', parent=self.root):
+            '撤销结果不明时，暂停该账户的新删除，继续读费和核实原操作。人员表修改后需要重新启动。' + fees_note + '\n\n启动本次全自动管理？', parent=self.root):
             self._start_blocked('confirmation', 'START_CANCELLED', '已取消本次启动。')
             return
         # A modal dialog runs a nested Tk loop. A stop, login, ledger switch or
@@ -2300,10 +2310,7 @@ class App:
                 self._start_blocked('confirmation', 'START_EVIDENCE_CHANGED',
                     '确认期间身份、人员表或费用核验发生变化，请重新读取后启动。')
                 return
-            if any(not action.get('read_only') for action in self.store.unresolved_actions()):
-                self._start_blocked('confirmation', 'UNRESOLVED_ACTION',
-                    '确认期间出现待核实操作，请先核实平台状态。')
-                return
+            self.responsibility_gate.deletion_status(self.store, account_scope=account_scope_for(self.config.account_id))
             self._claim_targets(self.last_keys)
         except Exception as exc:
             self._start_blocked('confirmation', 'START_RECHECK_FAILED', exc)
@@ -2327,10 +2334,13 @@ class App:
         """
         if self.pending_start is not None:
             return
-        if any(not action.get('read_only') for action in self.store.unresolved_actions()):
-            self._start_blocked('refresh', 'UNRESOLVED_ACTION', '请先核实上次操作的结果，再启动。')
-            self._diagnostic('start_refresh_blocked', reason_code='UNRESOLVED_ACTION')
-            return
+        if self.store.unresolved_actions():
+            try:
+                self.responsibility_gate.deletion_status(self.store, account_scope=account_scope_for(self.config.account_id))
+            except GuardError as exc:
+                self._start_blocked('refresh', 'UNRESOLVED_ACTION', exc)
+                self._diagnostic('start_refresh_blocked', reason_code='UNRESOLVED_ACTION')
+                return
         if self.browser is None or getattr(self.browser, 'closed', False):
             self._start_blocked('refresh', 'BROWSER_SESSION_CLOSED', '浏览器会话已关闭，请先登录并读取费用。')
             return
@@ -2398,7 +2408,9 @@ class App:
         self.management_context = None
         self.verified_this_cycle.clear()
         self.deferred_targets.clear()
+        self.retained_normal = None
         self.recovery_operation = None
+        self.reconcile_next = True
         self.single_revoke_id = None
         self.management_generation += 1
         self.candidate_queue.reset()
@@ -2501,23 +2513,23 @@ class App:
             self.stop(quiet=True)
             raise ValueError('表格已变化，自动管理暂停，请检查后重新启动。')
         unresolved = self.store.unresolved_actions()
-        possible_send = next((action for action in unresolved if not action.get('read_only')), None)
-        if possible_send:
+        # A write holds its account through reconciliation. Keep fee polls
+        # running and verify each original operation once per fresh collection.
+        if self.server_retry_until > time.monotonic():
             self.automatic = False
-            if self.recovery_operation != possible_send.get('operation_id') or not self.recovery_operation:
-                self.stop(quiet=True)
-                self.status_var.set('已有其他操作责任，请打开原处理记录核实。')
-                return
-            target = possible_send['tracking_id']
-            if target not in self.verified_this_cycle:
-                self.verified_this_cycle.add(target)
-                self._verify_operation(possible_send, automatic=True)
-            else:
-                code = 'OBSERVATION_FAILED' if possible_send['status'] == 'observation_failed' else 'AWAITING_ABSENCE'
-                self._wait_for_read(f"{possible_send['name']} 的原撤销提交结果待确认，保留其他人员的费用巡检。",
-                                    stage='reconciliation', reason_code=code)
+            self._poll_after_completion()
             return
-        if self.recovery_operation:
+        blocked, account_pending = self.responsibility_gate.deletion_status(
+            self.store, account_scope=account_scope_for(self.config.account_id))
+        possible = [action for action in unresolved if not action.get('read_only')]
+        recover = next((a for a in possible if a['tracking_id'] not in self.verified_this_cycle), None)
+        if recover and (account_pending or self.reconcile_next or not self._collection_is_current()):
+            self.reconcile_next = False
+            self.recovery_operation = recover['operation_id']
+            self.verified_this_cycle.add(recover['tracking_id'])
+            self._verify_operation(recover, automatic=True)
+            return
+        if self.recovery_operation and not possible:
             self._finish_recovery('reconciliation')
             self.read_retry_seconds = 0
             self.recovery_operation = None
@@ -2528,14 +2540,31 @@ class App:
             self.collect()
             return
         self.refresh_rows()
+        if account_pending:
+            self.automatic = False
+            self.queue_summary_var.set(account_hold_message(self.store.folder, account_pending))
+            self.status_var.set(self.queue_summary_var.get())
+            self._poll_after_completion()
+            return
         self.automatic = True
-        targets = [row for row in self.rows if row.get('tracking_id') not in self.deferred_targets
-                   and eligible_for_automatic_action(row, fees_current=self.collection_has_fees)]
+        retained = None
+        if self.retained_normal:
+            tracking_id, inventory, retry_at = self.retained_normal
+            if inventory == self._visible_key_kinds() and time.monotonic() < retry_at:
+                retained = tracking_id
+            else:
+                self.retained_normal = None
+        local_pending = {action['tracking_id'] for action in unresolved}
+        targets = [row for row in self.rows if eligible_for_automatic_action(row, fees_current=self.collection_has_fees)
+                   and row['tracking_id'] != retained
+                   and row['tracking_id'] not in self.deferred_targets and row['tracking_id'] not in local_pending
+                   and target_hash(row['tracking_id']) not in blocked]
         stamp = time.monotonic()
         scope = (self.management_generation, *self._collection_context())
-        self.candidate_queue.sync(targets, scope=scope, now=stamp)
+        ranks = self.store.candidate_order(self.rows, targets, scope=scope[3:])
+        self.candidate_queue.sync(targets, scope=scope, now=stamp, ranks=ranks)
         queue_state = self.candidate_queue.summary(now=stamp)
-        held_count = len(self.deferred_targets) + len(unresolved)
+        held_count = len(self.deferred_targets) + len(unresolved) + (retained is not None)
         held = f'另有 {held_count} 枚等待复查。' if held_count else ''
         self.queue_summary_var.set(
             f"待处理 {queue_state['count']} 枚，最长等待 {queue_state['oldest_wait_seconds']:.1f} 秒。"
@@ -2544,10 +2573,18 @@ class App:
             pending_read = next((action for action in unresolved
                                  if action['tracking_id'] not in self.verified_this_cycle), None)
             if pending_read:
+                self.reconcile_next = False
+                if not pending_read.get('read_only'):
+                    self.recovery_operation = pending_read['operation_id']
                 self.verified_this_cycle.add(pending_read['tracking_id'])
                 self._verify_operation(pending_read, automatic=True)
                 return
-            if self.retry_collection:
+            if possible:
+                self._wait_for_read('正在等待原撤销结果，其他受管 Key 继续巡检。',
+                                    stage='reconciliation', reason_code='AWAITING_ABSENCE')
+            elif self.retry_collection or retained is not None:
+                if retained is not None:
+                    self.queue_summary_var.set('已保留最后一枚普通 Key，继续读费。清单变化或需要复查类型时会重新核验。')
                 self._schedule_collection_poll()
             else:
                 self._diagnostic('automatic_management_stopped',
@@ -2571,14 +2608,19 @@ class App:
                 self.collect()
                 return
             self._diagnostic('candidate_selected', count=queue_state['count'])
+            self.reconcile_next = True
             self._execute_revoke(selected)
+
+    def _visible_key_kinds(self):
+        return frozenset((key['tracking_id'], key['key_type'] if key.get('key_type') in ('NORMAL', 'DSH') else None)
+                         for key in self.last_keys)
 
     def _current_revoke_target(self, row, *, forced=False):
         """Force uses verified identity; automatic management also needs quota evidence."""
         if (self.recovery_mode or not self.session_ready or (not forced and not self._collection_is_current())
                 or self.store.workbook_hash() != self.validated_hash):
             raise GuardError('身份或表格核验已失效；自动管理还需要有效费用核验。未执行删除。')
-        if any(not action.get('read_only') or action['tracking_id'] == row.get('tracking_id')
+        if any(action['tracking_id'] == row.get('tracking_id')
                for action in self.store.unresolved_actions()):
             raise GuardError('有上次操作待核实，请先核实平台状态；未执行新的删除。')
         current = next((item for item in self.store.evaluate()
@@ -2615,7 +2657,11 @@ class App:
                 raise GuardError('预检期间人员表或账本变化，结果未采用；未提交删除。')
             if (not isinstance(result, dict) or result.get('preflight_passed') is not True
                     or result.get('name') != name or result.get('tracking_id') != tracking_id
-                    or type(result.get('key_count')) is not int or result['key_count'] < 2):
+                    or type(result.get('key_count')) is not int
+                    or result['key_count'] < 2 and not (result['key_count'] == 1
+                        and is_principal(result.get('account_principal'))
+                        and (not is_principal(self.config.account_id)
+                             or result['account_principal'] == self.config.account_id))):
                 raise GuardError('只读预检结果与所选目标不一致，未提交删除。')
             self._action_state('inspect', '准备通过')
             self.status_var.set(f'{name}：管理只读预检通过。尚未提交删除，删除权限和撤销结果仍待验证；费用核验时间未延长。')
@@ -2635,9 +2681,11 @@ class App:
             self.error('尚未开始强制删除', '请先点击登录，再强制删除所选 Key；不要求读取费用或达到额度。当前没有发出删除请求。')
             return
         try:
-            if any(not action.get('read_only') or action['tracking_id'] == row.get('tracking_id')
-                   for action in self.store.unresolved_actions()):
+            pending = self.store.unresolved_actions()
+            if any(action['tracking_id'] == row.get('tracking_id') for action in pending):
                 raise GuardError('有上次操作待核实，请先核实平台状态；未执行新的删除。')
+            if pending:
+                self.responsibility_gate.check_available(self.store, account_scope=account_scope_for(self.config.account_id))
             self.store.read_people()
             fingerprint = self.store.workbook_hash()
             config = self.store.load()
@@ -2681,7 +2729,9 @@ class App:
                 raise GuardError('平台所选名称缺失、重名或 Tracking ID 已变化，未执行删除。')
             target = matches[0]
             self._claim_targets(result['keys'])
-            store.bind_forced_target(result['keys'], result['account_id'], name, target['tracking_id'])
+            observations = {k: result[k] for k in ('account_observations',) if k in result}
+            store.bind_forced_target(result['keys'], result['account_id'], name, target['tracking_id'],
+                                     **observations)
             self.config = store.load()
             self._invalidate_collection()
             self.start_refresh_required = True
@@ -2690,6 +2740,11 @@ class App:
             self.last_keys = result['keys']
             self._action_state('login', '已核验')
             self.refresh_rows()
+            _, owners = self.responsibility_gate.deletion_status(store, account_scope=account_scope_for(self.config.account_id))
+            if owners:
+                self._action_state('revoke', '等待原操作核实')
+                self.status_var.set(account_hold_message(store.folder, owners))
+                return
             # _browser_action releases busy in its finally block. Confirm only
             # after that block, and recheck the captured target after the modal.
             self.root.after(0, lambda: confirm(target))
@@ -2719,14 +2774,15 @@ class App:
             self.status_var.set(f"{row['name']} 上次操作尚未核实。请选中该人员，点击“核实平台状态”，再决定是否重新启动。")
             return
         from .browser_service import DeletePermit
-        permit = DeletePermit(target_tracking_id=row['tracking_id'])
-        self.delete_permit = permit
+        permit = DeletePermit(target_tracking_id=row['tracking_id'], purpose='forced' if forced else 'automatic')
         checked_hash = self.validated_hash
         checked_session = self.session_generation
         operation_store = self.store
         operation_id = uuid4().hex
         # Claim is shared by automatic and force; force only waives fees.
-        responsibility = self.responsibility_gate.claim(operation_store, operation_id, row['tracking_id'])
+        responsibility = self.responsibility_gate.claim(operation_store, operation_id, row['tracking_id'],
+                                                        account_scope=account_scope_for(self.config.account_id))
+        self.delete_permit = permit
         if single:
             self.single_revoke_id = operation_id
             self.action_states.pop('stop', None)
@@ -2792,8 +2848,7 @@ class App:
                 permit.decide(False)
                 return
             inventory = permit.prepared_inventory(row['tracking_id'])
-            recovery_evidence = {'schema': 1, 'account_id': evidence['account_id'],
-                                 **inventory, 'source': 'prepared_http_inventory_v1'}
+            recovery_evidence = prepared_evidence(evidence['account_id'], inventory)
             if not self.responsibility_gate.possible_send(operation_store, responsibility,
                     write_requested=lambda: record('requested',
                         ('所选目标与强制删除意图已复核，未要求达到额度；' if forced else '目标与额度已复核，') +
@@ -2886,7 +2941,13 @@ class App:
                 self.refresh_rows()
                 if self.observing and not single:
                     self.candidate_queue.note_not_submitted(row['tracking_id'])
-                    if exc.reason_code in {'KEY_TARGET_KIND_UNSUPPORTED', 'KEY_TARGET_NOT_DELETABLE',
+                    if exc.reason_code == 'KEY_LAST_NORMAL_RETAINED':
+                        inventory = self._visible_key_kinds()
+                        typed = inventory and all(kind in {'NORMAL', 'DSH'} for _, kind in inventory)
+                        self.retained_normal = (row['tracking_id'], inventory,
+                                                float('inf') if typed else time.monotonic() + 300)
+                        self._schedule_processing()
+                    elif exc.reason_code in {'KEY_TARGET_KIND_UNSUPPORTED', 'KEY_TARGET_NOT_DELETABLE',
                                             'KEY_TARGET_READ_FAILED', 'KEY_LAST_TARGET'}:
                         self.deferred_targets.add(row['tracking_id'])
                         self._schedule_processing()
@@ -2925,6 +2986,12 @@ class App:
             try:
                 self._process_next()
             except Exception as exc:
+                if isinstance(exc, RegistryError) and exc.reason_code in {'REGISTRY_ACCOUNT_PENDING', 'REGISTRY_OCCUPIED'}:
+                    # Another registered ledger can claim after the poll and before our write transaction.
+                    self.automatic = False
+                    self.status_var.set('其他操作已取得删除权，继续读取费用，待原操作结清后恢复。')
+                    self._poll_after_completion()
+                    return
                 self.stop(quiet=True)
                 if not self.closing:
                     self.error('自动管理已暂停', exc, dialog=False, next_step="请检查处理汇报，修正后重新读取费用并启动。")
@@ -3076,7 +3143,13 @@ class App:
             self.root.after_idle(self._show_recorded_operation, operation_store)
             if automatic and self.observing:
                 self._schedule_processing()
-        self._browser_action("verify_revoke", done, on_error=failed, name=row["name"], tracking_id=row["tracking_id"], known_keys=known_keys)
+        receipt = (previous or {}).get('recovery_evidence', {})
+        principal = receipt.get('account_principal')
+        identity = {'account_principal': principal} if is_principal(principal) else {}
+        if continuing and not previous.get('read_only'):
+            identity['require_http'] = True
+        self._browser_action("verify_revoke", done, on_error=failed, name=row["name"],
+                             tracking_id=row["tracking_id"], known_keys=known_keys, **identity)
 
     def _close_local_locks(self):
         try:

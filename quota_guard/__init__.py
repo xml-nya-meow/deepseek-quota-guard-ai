@@ -1,5 +1,5 @@
 """Windows quota management application."""
-__version__ = '0.2.0a3.dev8'
+__version__ = '0.2.0a3.dev9'
 
 # Native console inventories include user-created and app-managed entries.
 MAX_INVENTORY_KEYS = 1000

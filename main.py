@@ -34,6 +34,16 @@ def main():
                         help='Swap the matched below-budget controls and crossing targets in a batch acceptance run')
     parser.add_argument('--batch-seed', type=int,
                         help='Replay the fixture_seed from an offline batch acceptance result')
+    parser.add_argument('--batch-all-targets', action='store_true',
+                        help='Cross every ordinary key and verify automatic management preserves the last one')
+    parser.add_argument('--batch-fresh-inventory', action='store_true',
+                        help='Offline comparison only: disable reuse of a verified post-deletion inventory')
+    parser.add_argument('--batch-reorder', action='store_true',
+                        help='Reverse the remaining synthetic rows after each deletion')
+    parser.add_argument('--batch-delay-first', action='store_true',
+                        help='Drop the first synthetic delete response and apply its write after two checks')
+    parser.add_argument('--batch-layout', choices=('direct', 'multi_select', 'heldout_review'),
+                        help='Use this offline layout and shuffle rows using the fixture seed')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--demo', action='store_true', help='Open the full desktop app with a temporary local example account')
     modes.add_argument('--smoke', action='store_true', help='Open then close UI using isolated local test data')
@@ -47,7 +57,8 @@ def main():
     modes.add_argument('--unattended-acceptance', action='store_true', help='Run a 24-hour loopback desktop/4B soak in a NEW offline-acceptance-* directory')
     modes.add_argument('--unattended-smoke', action='store_true', help='Run the short loopback desktop/4B fault scenarios in a NEW offline-acceptance-* directory')
     args = parser.parse_args()
-    if (args.batch_reverse or args.batch_seed is not None) and args.batch_operator_acceptance is None:
+    if (args.batch_reverse or args.batch_seed is not None or args.batch_all_targets or args.batch_layout
+            or args.batch_fresh_inventory or args.batch_reorder or args.batch_delay_first) and args.batch_operator_acceptance is None:
         parser.error('Batch options require --batch-operator-acceptance SIZE.')
     if args.unattended_acceptance or args.unattended_smoke:
         if args.data_dir is None:
@@ -64,8 +75,19 @@ def main():
             parser.error('Batch acceptance requires a new --data-dir.')
         from quota_guard.batch_acceptance import run_batch_acceptance
         try:
+            options = {}
+            if args.batch_all_targets:
+                options['all_targets'] = True
+            if args.batch_layout:
+                options['layout'] = args.batch_layout
+            if args.batch_fresh_inventory:
+                options['reuse_inventory'] = False
+            if args.batch_reorder:
+                options['reorder'] = True
+            if args.batch_delay_first:
+                options['delay_first'] = True
             result = run_batch_acceptance(args.data_dir, args.batch_operator_acceptance,
-                                          reverse=args.batch_reverse, seed=args.batch_seed)
+                                          reverse=args.batch_reverse, seed=args.batch_seed, **options)
         except Exception:
             return 1
         return 0 if (result.get('passed') is True and type(result.get('real_requests')) is int

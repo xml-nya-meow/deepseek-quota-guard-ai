@@ -8,9 +8,11 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from .account_principal import is_principal
 from .core import DataStore, GuardError
 from .responsibility_registry import (
-    ResponsibilityRegistry, RegistryError, VERIFIED_TARGETS, validate_account_scope, validate_receipt,
+    ResponsibilityRegistry, RegistryError, account_scope_for, shares_write_scope,
+    validate_account_scope, validate_receipt,
 )
 
 ANCHOR_KEY = 'responsibility_anchor_v1'
@@ -22,6 +24,15 @@ def ledger_id(store):
 
 def target_hash(tracking_id):
     return sha256(tracking_id.encode('utf-8')).hexdigest()
+
+
+def account_hold_message(folder, owners):
+    other = [path for path in owners if Path(path) != Path(folder)]
+    if other:
+        return ('同一账户或身份尚未区分的账户在其他账本有待核实的撤销。继续读费，暂停新删除。'
+                '请正常关闭当前窗口以释放本机目标锁，在原账本点击“核实平台状态”。结清后即可返回当前账本。'
+                '原账本：' + '、'.join(other))
+    return '此账户已有撤销待核实。继续读取费用，原操作结清后自动恢复新删除。'
 
 
 def ledger_anchor(store):
@@ -205,13 +216,16 @@ class ResponsibilityGate:
                 # Each active claim needs its own persisted owner-side evidence,
                 # even when a newer claim already advanced this ledger's anchor.
                 from .declared_recovery import SEND_PREFIX, _json_row
+                owner_account = store.load(require_workbook=False).account_id
                 with store._connect() as db:
                     records = {a.get('operation_id'): a for a in store._action_history(db)}
                     for obligation in scoped:
                         receipt = obligation['receipt']
                         operation = receipt['operation_id']
                         local = records.get(operation)
-                        if (local is None or local.get('responsibility') != receipt or local.get('inherited_from_period')
+                        scope = obligation['account_scope']
+                        if ((is_principal(scope) and scope != owner_account)
+                                or local is None or local.get('responsibility') != receipt or local.get('inherited_from_period')
                                 or local.get('read_only') or target_hash(local['tracking_id']) != receipt['target_hash']):
                             raise RegistryError('REGISTRY_LEDGER_MISMATCH')
                         witness = _json_row(db, SEND_PREFIX + operation)
@@ -223,12 +237,16 @@ class ResponsibilityGate:
         self.check_available(store, account_scope=None)
 
     def check_available(self, store, *, account_scope):
-        """Validate all registered ledgers and return the occupied target digests.
+        occupied, account_pending = self.deletion_status(store, account_scope=account_scope)
+        if account_pending:
+            raise RegistryError('REGISTRY_ACCOUNT_PENDING')
+        return occupied
 
-        Old or manually handed-off responsibilities still fence the entire scope.
-        VERIFIED_TARGETS overlaps equal full IDs across every account identity.
-        """
+    def deletion_status(self, store, *, account_scope):
+        """Return occupied target digests and original ledger paths holding this account."""
         validate_account_scope(account_scope)
+        if is_principal(account_scope) and account_scope != account_scope_for(store.load(require_workbook=False).account_id):
+            raise RegistryError('REGISTRY_LEDGER_MISMATCH')
         state = self.registry.snapshot()
         if state['phase'] != 'ready':
             self._resume_membership(store, state)
@@ -236,14 +254,16 @@ class ResponsibilityGate:
         self._enroll(store)
         obligations = self.registry.open_obligations()
         blocked = set()
+        owners = set()
         for obligation in obligations:
             scope = obligation['account_scope']
             if scope is None or account_scope is None:
                 raise GuardError('共享范围仍有待核实操作，自动和强制删除均已暂停。请打开原账本并核实：'
                                  + obligation['ledger_path'] + '；操作 ' + obligation['receipt']['operation_id'])
-            if account_scope == VERIFIED_TARGETS or scope in (VERIFIED_TARGETS, account_scope):
-                blocked.add(obligation['receipt']['target_hash'])
-        return frozenset(blocked)
+            blocked.add(obligation['receipt']['target_hash'])
+            if shares_write_scope(account_scope, scope):
+                owners.add(obligation['ledger_path'])
+        return frozenset(blocked), tuple(sorted(owners))
 
     def claim(self, store, operation_id, tracking_id, *, allow_declared_recovery=True, account_scope=None):
         if not allow_declared_recovery and account_scope is not None:

@@ -434,6 +434,54 @@ class ConsoleKeyManager:
                     max_redirects=0, max_retries=0, fail_on_status_code=False,
                     ignore_https_errors=False)
 
+    def verify_request_session(self, request):
+        if (not self._headers.get('Authorization')
+                or request.header_value('authorization') != self._headers['Authorization']):
+            raise GuardError('实际请求与已核验的账号会话不一致，已停止提交。')
+
+    def require_normal_survivor(self, prepared, kinds=None):
+        """Only a second, explicitly ordinary key can keep automatic deletion eligible."""
+        from .revocation_permit import RevocationNotSubmitted
+        kinds = self._prepared_types if kinds is None else kinds
+        if not kinds or kinds.get(prepared.tracking_id) != 'NORMAL':
+            raise KeyReadError('KEY_TARGET_KIND_UNSUPPORTED')
+        if not any(key != prepared.tracking_id and kind == 'NORMAL' for key, kind in kinds.items()):
+            self._report('key_auto_retained', reason_code='KEY_LAST_NORMAL_RETAINED')
+            raise RevocationNotSubmitted(reason_code='KEY_LAST_NORMAL_RETAINED')
+    def verify_request_target(self, prepared, *, automatic):
+        """The paused request may follow a long UI interaction; re-read its exact target."""
+        entries = self._read_inventory(selected_id=prepared.tracking_id)
+        exact = next((item for item in entries if item.tracking_id == prepared.tracking_id), None)
+        if (exact is None or exact.kind != 'NORMAL' or _target(exact.row) != prepared
+                or sum(self._app_managed_names.get(item.tracking_id, item.name) == prepared.name
+                       for item in entries) != 1
+                or any(item.tracking_id != prepared.tracking_id and
+                       item.row.get('sensitive_id') == prepared.sensitive_id for item in entries)):
+            raise KeyReadError('KEY_LIST_IDENTITY_MISMATCH')
+        kinds = {item.tracking_id: item.kind for item in entries}
+        if automatic:
+            self.require_normal_survivor(prepared, kinds)
+        if kinds != self._prepared_types:
+            raise KeyReadError('KEY_LIST_IDENTITY_MISMATCH')
+
+    def verify_session_principal(self, expected):
+        from .account_principal import PRINCIPAL_URLS, account_tag, is_principal, matched_principal
+        if not is_principal(expected):
+            raise GuardError('缺少原账号主体证据。')
+        tags = []
+        for url in PRINCIPAL_URLS:
+            response = None
+            try:
+                options = self._options()
+                options['headers']['Cache-Control'] = 'no-cache'
+                response = self._context.request.get(url, **options)
+                tags.append(account_tag(self._payload(response, url)))
+            finally:
+                self._dispose(response)
+        if matched_principal(tags) != expected:
+            raise GuardError('未能通过独立的账号读取重新核实原账号主体。')
+        return expected
+
     def _report(self, event, **fields):
         try:
             self._emit(event, **fields)
@@ -533,7 +581,7 @@ class ConsoleKeyManager:
         finally:
             self._dispose(response)
 
-    def read_keys(self):
+    def read_keys(self, *, comparison_keys=()):
         """Read identities, including after a submission; never issue a target.
 
         Surviving entries need identities, not delete parameters. The caller
@@ -541,6 +589,7 @@ class ConsoleKeyManager:
         """
         self._issued = None
         result = []
+        display_names = {key['tracking_id']: key['name'] for key in comparison_keys}
         try:
             for item in self._read_inventory():
                 if self._prepared_types is not None:
@@ -552,6 +601,11 @@ class ConsoleKeyManager:
                         raise KeyReadError('KEY_LIST_IDENTITY_MISMATCH')
                 name = (self._app_managed_names.get(item.tracking_id, item.name)
                         if item.kind == 'DSH' else item.name)
+                if item.kind == 'DSH' and item.tracking_id in display_names:
+                    displayed = display_names[item.tracking_id]
+                    if not _DSH_DISPLAY.fullmatch(displayed):
+                        raise KeyReadError('KEY_LIST_IDENTITY_MISMATCH')
+                    name = displayed
                 result.append({'name': name, 'tracking_id': item.tracking_id})
         except Exception:
             self._prepared_types = None

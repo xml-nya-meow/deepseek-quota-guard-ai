@@ -378,6 +378,7 @@ class OperatorRuntime:
         self.assets = None; self._server = None; self._temporary = None
         self._busy = threading.Lock(); self._lifecycle = threading.RLock()
         self._slots = [self._busy] + [threading.Lock() for _ in range(parallel_slots - 1)]
+        self.parallel_slots = parallel_slots
         self._token = secrets.token_hex(24)
         self._http = loopback_http_opener()
         self.origin = None; self.last_metrics = {}; self.decisions = 0

@@ -23,6 +23,7 @@ import time
 import uuid
 
 from . import MAX_INVENTORY_KEYS
+from .account_principal import is_principal, verify_observations
 from .core import AccountMismatch, GuardError, _safe_detail
 from .revocation_permit import DeletePermit, KeyInspectionError, RevocationNotSubmitted
 from .operator_status import AI_COLLECTION_REASONS, OperatorCollectionError
@@ -221,11 +222,14 @@ def _worker_failure(exc, action, permit):
 def _inspection_result(value, expected):
     """Child and parent independently constrain this read-only IPC payload."""
     fields = {'preflight_passed', 'name', 'tracking_id', 'key_count'}
+    if isinstance(value, dict) and value.get('key_count') == 1 and is_principal(value.get('account_principal')):
+        fields.add('account_principal')
     if (not isinstance(value, dict) or set(value) != fields
             or value.get('preflight_passed') is not True
             or not isinstance(value.get('name'), str) or not 0 < len(value['name']) <= 512
             or not isinstance(value.get('tracking_id'), str) or len(value['tracking_id']) != 36
-            or type(value.get('key_count')) is not int or not 2 <= value['key_count'] <= MAX_INVENTORY_KEYS
+            or type(value.get('key_count')) is not int
+            or not (1 if 'account_principal' in fields else 2) <= value['key_count'] <= MAX_INVENTORY_KEYS
             or value['name'] != expected.get('name')
             or value['tracking_id'] != expected.get('tracking_id')):
         raise KeyInspectionError()
@@ -237,7 +241,12 @@ def _identity_read_result(value, expected):
     from .browser_service import UUID_PATTERN, check_identity, identity_read_args
     from .core import clean_name
     args = identity_read_args(expected)
-    if (not isinstance(value, dict) or set(value) != {'keys', 'account_id'}
+    fields = {'keys', 'account_id'}
+    principal = None
+    if isinstance(value, dict) and 'account_observations' in value:
+        principal = verify_observations(value.get('account_id'), value['account_observations'])
+        fields.add('account_observations')
+    if (not isinstance(value, dict) or set(value) != fields
             or not isinstance(value.get('keys'), list) or not 1 <= len(value['keys']) <= MAX_INVENTORY_KEYS):
         raise GuardError('只读 Key 核验结果不符合约定，未采用本次结果。')
     keys = []
@@ -251,10 +260,10 @@ def _identity_read_result(value, expected):
         keys.append({'name': key['name'], 'tracking_id': key['tracking_id']})
     if len({key['tracking_id'].lower() for key in keys}) != len(keys):
         raise GuardError('只读 Key 核验结果含重复身份，未采用本次结果。')
-    identity = check_identity(keys, **args)
+    identity = check_identity(keys, **args, observed_principal=principal)
     if value.get('account_id') != identity:
         raise AccountMismatch('只读 Key 核验的账户标识不一致，未采用本次结果。')
-    return {'keys': keys, 'account_id': identity}
+    return {**value, 'keys': keys, 'account_id': identity}
 
 
 def _browser_worker(connection):
@@ -298,7 +307,8 @@ def _browser_worker(connection):
                             active_action = None
                             continue
                     if action == 'revoke':
-                        permit = DeletePermit(target_tracking_id=kwargs['tracking_id'])
+                        permit = DeletePermit(target_tracking_id=kwargs['tracking_id'],
+                                              purpose=message.get('permit_purpose', 'automatic'))
                         kwargs['permit'] = permit
                     stage = _STAGES.get(action, '正在操作平台')
                     connection.send({'kind': 'progress', 'session': session,
@@ -320,6 +330,7 @@ def _browser_worker(connection):
             if permit is not None and permit.ready.is_set() and not ready_sent:
                 ready_sent = True
                 connection.send({'kind': 'permit_ready', 'session': session, 'task': task,
+                                 'permit_purpose': permit.purpose,
                                  'prepared_inventory': permit.prepared_inventory(kwargs['tracking_id'])})
             current = getattr(service, 'progress', None)
             if isinstance(current, dict) and isinstance(current.get('stage'), str) and current['stage'] != stage:
@@ -699,8 +710,11 @@ class IsolatedBrowserService:
                                               'task': task.number, 'names': task.target_lock_names})
                 return
             task.dispatched = True
-            self._outbox.put({'kind': 'action', 'session': self._session, 'task': task.number,
-                              'action': task.action, 'kwargs': task.kwargs})
+            command = {'kind': 'action', 'session': self._session, 'task': task.number,
+                       'action': task.action, 'kwargs': task.kwargs}
+            if task.permit is not None:
+                command['permit_purpose'] = task.permit.purpose
+            self._outbox.put(command)
         self._log('browser_action_started', action=task.action, task_id=task.number)
 
     @staticmethod
@@ -918,11 +932,17 @@ class IsolatedBrowserService:
         elif kind == 'permit_ready' and task.permit is not None:
             try:
                 inventory = message.get('prepared_inventory')
-                if (task.action != 'revoke' or not isinstance(inventory, dict)
-                        or set(inventory) != {'target_tracking_id', 'known_tracking_ids'}
+                fields = {'target_tracking_id', 'known_tracking_ids'}
+                principal = inventory.get('account_principal') if isinstance(inventory, dict) else None
+                if is_principal(principal):
+                    fields.add('account_principal')
+                if (task.action != 'revoke' or message.get('permit_purpose', 'automatic') != task.permit.purpose
+                        or not isinstance(inventory, dict)
+                        or set(inventory) != fields
                         or inventory['target_tracking_id'] != task.kwargs['tracking_id']):
                     raise GuardError('撤销准备与当前目标不一致。')
-                task.permit.set_prepared_inventory(inventory['target_tracking_id'], inventory['known_tracking_ids'])
+                task.permit.set_prepared_inventory(inventory['target_tracking_id'], inventory['known_tracking_ids'],
+                                                   account_principal=principal)
             except (KeyError, TypeError, GuardError):
                 self._abort('撤销准备证据未通过核验，未授权提交')
                 return
