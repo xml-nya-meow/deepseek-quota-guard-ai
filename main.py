@@ -47,6 +47,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--demo', action='store_true', help='Open the full desktop app with a temporary local example account')
     modes.add_argument('--smoke', action='store_true', help='Open then close UI using isolated local test data')
+    modes.add_argument('--offline-upgrade-check', action='store_true',
+                       help='Reopen the tagged synthetic installer-upgrade fixture without a platform connection')
     modes.add_argument('--browser-smoke', action='store_true', help='Check bundled Chromium using about:blank only')
     modes.add_argument('--batch-operator-acceptance', type=int, choices=(2, 10, 30, 100), metavar='SIZE',
                        help='Check simultaneous or staggered quota crossings on the offline platform')
@@ -60,6 +62,14 @@ def main():
     if (args.batch_reverse or args.batch_seed is not None or args.batch_all_targets or args.batch_layout
             or args.batch_fresh_inventory or args.batch_reorder or args.batch_delay_first) and args.batch_operator_acceptance is None:
         parser.error('Batch options require --batch-operator-acceptance SIZE.')
+    if args.offline_upgrade_check:
+        if args.data_dir is None:
+            parser.error('The offline upgrade check requires its explicit synthetic data directory.')
+        from quota_guard.installer_fixture import check_upgrade_fixture
+        try:
+            return 0 if check_upgrade_fixture(args.data_dir) else 1
+        except Exception:
+            return 1
     if args.unattended_acceptance or args.unattended_smoke:
         if args.data_dir is None:
             parser.error('The unattended check requires a new explicit --data-dir.')
