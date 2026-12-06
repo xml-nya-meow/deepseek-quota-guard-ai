@@ -65,6 +65,7 @@ class WindowLayoutTests(unittest.TestCase):
     def test_main_window_shrinks_with_scroll_fallback_and_grows_table(self):
         app = App(self.root, Path(self.temp.name))
         self.addCleanup(app.folder_lock.close)
+        app.desktop.go('people')
         self.root.deiconify()
         self.root.geometry('640x420')
         self.settle()

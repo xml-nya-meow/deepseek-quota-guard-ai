@@ -58,6 +58,31 @@ class ActivityReportTests(unittest.TestCase):
         frame.show(recent, [], ledger="another")
         self.assertNotIn("1", frame.tree.get_children())
 
+    def test_filtering_search_and_pending_navigation_retain_the_original_record(self):
+        locate = Mock()
+        frame = ActivityReportFrame(self.root, on_locate=locate)
+        pending = dict(id=1, kind="action", status="unknown_result", operation_id="op-1",
+                       name="同名", tracking_id="first-identity")
+        events = [dict(id=2, kind="snapshot", source_id="cost-A"), dict(id=3, kind=None)]
+        frame.show(events, iter([pending]), ledger="original")
+        self.assertEqual(frame.pending_snapshot, ("original", (pending,)))
+        frame.view_filter.set("费用与额度")
+        frame.search.set("COST-a")
+        self.assertEqual(frame.tree.get_children(), ("2",))
+        self.assertIn("费用来源 cost-A", frame.reference.get())
+        frame.search.set("other")
+        self.assertFalse(frame.tree.get_children())
+        self.assertIn("没有符合筛选条件", frame.summary.get())
+        frame.locate.invoke()
+        self.assertEqual(frame.tree.selection(), ("1",))
+        self.assertEqual(frame.view_filter.get(), "待核实")
+        locate.assert_not_called()
+        frame.locate.invoke()
+        locate.assert_called_once_with("op-1", "first-identity")
+        frame.view_filter.set("账本变更")
+        self.assertEqual(frame.tree.get_children(), ("3",))
+        self.assertIn("类型未知", frame.record_title.get())
+
     def test_partial_and_legacy_read_only_timelines_do_not_infer_a_submission(self):
         frame = ActivityReportFrame(self.root, on_locate=Mock())
         origin = dict(id=2, kind="action", operation_id="old-observation", tracking_id="fixture",
@@ -167,7 +192,7 @@ class ActivityNavigationTests(unittest.TestCase):
         self.app.activity_report.locate.invoke()
         self.assertEqual(self.app.selected()["tracking_id"], "test-key-b")
         self.assertEqual(self.app.selected()["operation_id"], "selected-op")
-        self.assertEqual(self.app.review_tabs.select(), str(self.app.overview_tab))
+        self.assertEqual(self.app.review_tabs.select(), str(self.app.people_tab))
         self.assertIn("selected-op", self.app.detail_var.get())
         self.assertEqual(self.app.browser.calls, [])
         self.assertEqual(self.store.events(), before)

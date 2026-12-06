@@ -9,6 +9,9 @@
 | defusedxml | 0.7.1 | https://github.com/tiran/defusedxml |
 | Playwright | 1.64.1 | https://playwright.dev/python/ |
 | PyInstaller（构建） | 6.22.3 | https://pyinstaller.org/ |
+| deepseek-gateway（可选团队网关） | `0db3001be5869d09ead6c5c47684d7545fb32132`，MIT | [TesterNaN/deepseek-gateway](https://github.com/TesterNaN/deepseek-gateway/tree/0db3001be5869d09ead6c5c47684d7545fb32132) |
+
+网关的原始源码压缩包、MIT 许可及部署适配文件随应用分发。导出的独立网关在自己的虚拟环境运行。其配置和虚拟 Key 由该网关管理。参见[团队网关](docs/gateway-option.md)。
 
 直接与传递依赖的完整版本以仓库根目录的 `requirements.lock` 为准。浏览器组件版本从已安装 Playwright 的清单解析；每次便携构建会在 `BUILD-INFO.json` 中记录 Python、依赖与浏览器 revision，不包含构建机器用户名或路径。
 

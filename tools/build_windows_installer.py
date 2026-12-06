@@ -84,8 +84,18 @@ def build_installer(archive, report, output):
         setup = work / 'Setup.exe'
         hashes = work / 'asset-hashes.tsv'
         write_asset_hashes(archive, hashes)
+        # A historical portable ZIP may predate branding. New installers always
+        # take their icon from their own payload, even when built from another checkout.
+        icon_args = []
+        with ZipFile(archive) as zipped:
+            member = PORTABLE_ROOT + '_internal/quota_guard/assets/whale-icon.ico'
+            if member in zipped.namelist():
+                icon = work / 'app.ico'
+                icon.write_bytes(zipped.read(member))
+                icon_args = ['/win32icon:' + str(icon), '/resource:' + str(icon) + ',app.ico']
         subprocess.run([str(compiler), '/nologo', '/target:winexe', '/platform:x64', '/optimize+',
                         '/codepage:65001', '/utf8output', '/out:' + str(setup),
+                        *icon_args,
                         '/resource:' + str(hashes) + ',asset-hashes.tsv',
                         '/win32manifest:' + str(WINDOWS / 'setup.manifest'),
                         '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',

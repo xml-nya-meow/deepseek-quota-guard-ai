@@ -30,6 +30,10 @@ class InstallerFixtureTests(unittest.TestCase):
         self.assertEqual((evidence['status'], evidence['browser_starts'], evidence['real_requests']),
                          ('unknown_result', 0, 0))
         self.assertTrue(evidence['window_destroyed'])
+        self.assertCountEqual(evidence['workspace_pages'],
+                              ['overview', 'people', 'fees', 'manage', 'recovery', 'gateway', 'activity', 'settings'])
+        self.assertTrue(evidence['detached_and_docked'])
+        self.assertEqual(evidence['simultaneous_detached_pages'], 2)
         with self.assertRaises(ValueError):
             seed_upgrade_fixture(self.home)
 

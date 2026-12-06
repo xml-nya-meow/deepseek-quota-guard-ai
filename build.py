@@ -18,6 +18,12 @@ ROOT = Path(__file__).resolve().parent
 APP_NAME = "DeepSeekQuotaGuardAI"
 PYTHON_VERSIONS = {"3.12.14", "3.13.17"}
 BROWSER_COMPONENTS = ("chromium", "ffmpeg", "winldd")
+DESKTOP_FILES = (
+    "quota_guard/assets/whale-icon.ico", "quota_guard/assets/whale-icon.png",
+    "quota_guard/assets/whale-banner.png", "third_party/deepseek-gateway/upstream.zip",
+    "third_party/deepseek-gateway/LICENSE", "third_party/deepseek-gateway/requirements-local.txt",
+    "third_party/deepseek-gateway/启动本机网关.cmd",
+)
 BROWSER_DATA_NAMES = {
     ".links", "%systemdrive%", "%userprofile%", "%appdata%", "%localappdata%", "%programdata%", "programdata",
     "user data", "default", "guest profile", "system profile", "local state", "preferences", "secure preferences",
@@ -244,16 +250,25 @@ def build(args: argparse.Namespace) -> Path:
         if not template.is_file():
             raise RuntimeError("The personnel workbook template is missing.")
         data_args = ["--add-data", f"{template};templates"]
+        for name in DESKTOP_FILES:
+            data_args.extend(["--add-data", f"{ROOT / name};{Path(name).parent.as_posix()}"])
         for component in components:
             # runtime/.links contains development paths and is never copied.
             data_args.extend(["--add-data", f"{component};browser-runtime/{component.name}"])
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
+            "--icon", str(ROOT / "quota_guard/assets/whale-icon.ico"),
             "--name", APP_NAME, "--distpath", str(staging / "dist"),
             "--workpath", str(staging / "work"), "--specpath", str(staging / "spec"),
             *data_args, str(ROOT / "main.py"),
         ], cwd=ROOT, env=environment, check=True)
         bundle = staging / "dist" / APP_NAME
+        desktop_hashes = {}
+        for name in DESKTOP_FILES:
+            data = (bundle / "_internal" / name).read_bytes()
+            if data != (ROOT / name).read_bytes():
+                raise RuntimeError(f"Packaged desktop resource differs from its source: {name}")
+            desktop_hashes[name] = sha256(data).hexdigest()
         ai_target = bundle / 'local-ai'
         ai_target.mkdir()
         (ai_target / 'asset-lock.json').write_bytes(ai_lock)
@@ -278,6 +293,7 @@ def build(args: argparse.Namespace) -> Path:
             "application_version": __import__('quota_guard').__version__,
             "python": python_version, "platform": "Windows x64",
             "dependencies": versions, "browser_revisions": revisions,
+            "desktop_resources_sha256": desktop_hashes,
             "local_ai_manifest_sha256": sha256(ai_lock).hexdigest(),
             "operator_ai_manifest_sha256": operator_lock_hash,
             "ai_roles": {"web_operator": "Qwen3-4B-Instruct-2507 Q4_K_M",

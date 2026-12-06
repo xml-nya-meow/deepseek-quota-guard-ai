@@ -26,6 +26,7 @@ ai-smoke.json
 *.exe
 *.dll
 *.zip
+!third_party/deepseek-gateway/upstream.zip
 *.7z
 
 # Local user data, bills, browser sessions and logs

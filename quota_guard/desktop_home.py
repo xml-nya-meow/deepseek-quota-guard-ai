@@ -3,7 +3,19 @@ import tkinter as tk
 from tkinter import ttk
 
 from .fee_review import FeeReviewFrame, amount_text
-from .window_layout import ScrollableContent
+from .gateway_ui import GatewayPanel
+from .whale_art import WhaleArtwork, window_icon
+from .window_layout import watch_writes
+ROUTES = (
+    ("overview", "总览", "总览", "\ue80f"),
+    ("people", "人员与额度", "人员", "\ue716"),
+    ("fees", "费用核对", "费用", "\ue8c7"),
+    ("manage", "自动管理", "巡检", "\ue9d9"),
+    ("recovery", "撤销与恢复", "恢复", "\ue81c"),
+    ("gateway", "团队网关", "网关", "\ue968"),
+    ("activity", "运行日志", "日志", "\ue8fd"),
+    ("settings", "设置", "设置", "\ue713"),
+)
 
 
 def next_step(app):
@@ -66,65 +78,126 @@ class DesktopHome:
         self.roster_summary = tk.StringVar()
         self.primary_key = None
 
-        footer = ttk.Frame(app.root, padding=(18, 5))
+        from .workspace_deck import WorkspaceDeck
+        from .workspace_operations import build_operations
+
+        self.mark = window_icon(app.root)
+        self.nav_items = {}
+        self.compact = False
+        self.prefer_compact = None
+        self.rail = rail = ttk.Frame(app.root, style="Shell.Rail.TFrame", width=180)
+        rail.pack(side="left", fill="y")
+        rail.pack_propagate(False)
+        brand = ttk.Frame(rail, style="Shell.Rail.TFrame", padding=(8, 14))
+        brand.pack(fill="x")
+        if self.mark is not None:
+            ttk.Label(brand, image=self.mark, style="Shell.Rail.TLabel").pack(side="left", padx=(4, 6))
+        self.brand = ttk.Label(brand, text="额度管理", style="Shell.Rail.TLabel", font=("Microsoft YaHei UI", 15, "bold"))
+        self.brand.pack(side="left")
+        footer = ttk.Frame(app.root, padding=(12, 4))
         footer.pack(side="bottom", fill="x")
-        note = ttk.Label(footer, textvariable=app.status_var, justify="left", wraplength=950)
+        note = ttk.Label(footer, textvariable=app.status_var, justify="left", wraplength=850)
         note.pack(anchor="w")
-        self.progress = ttk.Label(footer, textvariable=app.progress_var, style="Muted.TLabel", justify="left", wraplength=950)
-        self.audit = ttk.Label(footer, textvariable=app.audit_var, style="Warn.TLabel", justify="left", wraplength=950)
-        footer.bind("<Configure>", lambda e: self._wrap((note, self.progress, self.audit), e.width - 40))
-        app.main_content = ScrollableContent(app.root, padding=(16, 10), fit_width=True)
-        app.main_content.pack(fill="both", expand=True)
-        outer = app.main_content.content
-        header = ttk.Frame(outer)
-        header.pack(fill="x", pady=(0, 10))
-        title = "DeepSeek 额度管理"
-        if app.is_demo:
-            title += "  ·  示例账本"
-        ttk.Label(header, text=title, style="Title.TLabel", font=("Microsoft YaHei UI", 17, "bold")).pack(side="left")
-        self.state_badge = ttk.Label(header, textvariable=self.status, style="Workspace.State.TLabel", padding=(10, 4))
-        self.state_badge.pack(side="right")
-        self.stop = self.button(header, "stop", "停止管理", app.stop)
-        self.interrupt = self.button(header, "interrupt", "中断当前操作", app.interrupt_operation)
+        self.progress = ttk.Label(footer, textvariable=app.progress_var, style="Muted.TLabel", justify="left")
+        self.audit = ttk.Label(footer, textvariable=app.audit_var, style="Warn.TLabel", justify="left")
+        footer.bind("<Configure>", lambda e: self._wrap((note, self.progress, self.audit), e.width - 32))
+        top = ttk.Frame(app.root, padding=(12, 8))
+        top.pack(fill="x")
+        self.page_name = tk.StringVar()
+        self.collapse = ttk.Button(top, text="收起导航", command=self.toggle_sidebar, style="Shell.Tool.TButton")
+        self.collapse.pack(side="left")
+        self.caption = ttk.Label(top, textvariable=self.page_name, font=("Microsoft YaHei UI", 12, "bold"))
+        self.caption.pack(side="left", padx=10)
+        self.detach = ttk.Button(top, text="独立窗口", style="Shell.Tool.TButton", command=lambda: self.deck.toggle_window())
+        self.detach.pack(side="right")
+        self.state_badge = ttk.Label(top, textvariable=self.status, style="Workspace.State.TLabel", padding=(6, 3))
+        self.state_badge.pack(side="right", padx=7)
+        self.stop = self.button(top, "stop", "停止管理", app.stop)
+        self.interrupt = self.button(top, "interrupt", "中断当前操作", app.interrupt_operation)
 
-        tabs = app.review_tabs = ttk.Notebook(outer)
-        tabs.pack(fill="both", expand=True)
-        app.overview_tab = ttk.Frame(tabs, padding=(14, 12))
-        app.fee_review = FeeReviewFrame(tabs, on_start=app._button_command("start", app.start))
+        self.deck = app.review_tabs = WorkspaceDeck(app.root, self._selected_page)
+        self.deck.pack(fill="both", expand=True)
+        pages = {}
+        for key, title, short, glyph in ROUTES:
+            if key == "fees":
+                factory = lambda owner: FeeReviewFrame(owner, on_start=app._button_command("start", app.start))
+            elif key == "gateway":
+                factory = lambda owner: GatewayPanel(owner, home_folder=app.home_folder)
+            else:
+                factory = ttk.Frame
+            pages[key] = self.deck.add_page(key, title, factory)
+            row = ttk.Frame(rail, style="Shell.Rail.TFrame")
+            row.pack(fill="x", padx=6, pady=1)
+            icon = ttk.Label(row, text=glyph, style="Shell.Icon.TLabel", font=("Segoe MDL2 Assets", 13))
+            icon.pack(side="left", fill="y", ipadx=5)
+            button = ttk.Button(row, text=title, style="Shell.Nav.TButton", command=lambda k=key: self.go(k))
+            button.pack(side="left", fill="x", expand=True)
+            icon.bind("<Button-1>", lambda e, k=key: self.go(k))
+            self.nav_items[key] = (row, icon, button, title, short)
+        app.overview_tab = pages["overview"]
+        app.people_tab = pages["people"]
+        app.fee_review = pages["fees"]
+        app.reports_tab = pages["activity"]
+        self.gateway_tab = pages["gateway"]
+        self.tools_tab = pages["settings"]
         app.buttons["start"] = app.fee_review.start_button
-        app.reports_tab = ttk.Frame(tabs, padding=(12, 10))
-        self.tools_tab = ttk.Frame(tabs, padding=(14, 10))
-        for panel, label in ((app.overview_tab, "管理工作台"), (app.fee_review, "费用核对"),
-                             (app.reports_tab, "处理记录"), (self.tools_tab, "工具与设置")):
-            tabs.add(panel, text=label)
-        tabs.bind("<<NotebookTabChanged>>", app._review_tab_changed)
         self._build_overview(app.overview_tab)
-        self._build_reports(app.reports_tab)
-        self._build_tools(self.tools_tab)
-        app.audit_var.trace_add("write", self._audit_visibility)
-        for page in (app.overview_tab, app.fee_review, app.reports_tab, self.tools_tab):
-            page.bind("<Configure>", self._fit_page, add=True)
-        tabs.bind("<<NotebookTabChanged>>", self._fit_page, add=True)
+        self._build_people(app.people_tab)
+        self.operation_views = build_operations(self, pages)
+        watch_writes(footer, app.audit_var, self._audit_visibility)
+        self.go("overview")
+        app.root.bind("<Configure>", self._fit_shell, add=True)
 
-    def _fit_page(self, _event=None):
+    def go(self, key):
+        self.deck.show(key)
+
+    def _selected_page(self, key):
         app = self.app
-        tabs = app.review_tabs
-        selected = tabs.select()
-        if not selected or not tabs.winfo_ismapped():
+        self.page_name.set(self.deck.titles[key])
+        app.main_content = self.deck.scrollers[key]
+        self.detach.configure(text="停靠到主窗口" if key in self.deck.detached else "独立窗口")
+        for route, (row, icon, button, _, _) in self.nav_items.items():
+            chosen = route == key
+            row.configure(style="Shell.Selected.TFrame" if chosen else "Shell.Rail.TFrame")
+            icon.configure(style="Shell.ChosenIcon.TLabel" if chosen else "Shell.Icon.TLabel")
+            button.configure(style="Shell.Selected.TButton" if chosen else "Shell.Nav.TButton")
+        if key in {"fees", "overview"} and hasattr(app, "desktop"):
+            app._refresh_fee_review()
+        if key in {"activity", "recovery"} and app.config:
+            app.refresh_events()
+        self.operation_views.refresh()
+
+    def toggle_sidebar(self):
+        self.prefer_compact = not self.compact
+        self._size_rail(self.prefer_compact)
+
+    def _fit_shell(self, event):
+        if event.widget is self.app.root:
+            narrow = event.width < self.app.root.winfo_pixels('620p')
+            self._size_rail(narrow if self.prefer_compact is None else self.prefer_compact)
+
+    def _size_rail(self, compact):
+        if compact == self.compact:
             return
-        page = tabs.nametowidget(selected)
-        natural = page.winfo_reqheight()
-        # The rosters and timeline can shrink their tables and scroll them.
-        # Settings forms keep their full height in the outer scroll container.
-        height = natural if page is self.tools_tab else min(natural, max(440, app.main_content.canvas.winfo_height() - tabs.winfo_y() - 65))
-        if int(tabs.cget("height") or 0) != height:
-            tabs.configure(height=height)
+        self.compact = compact
+        self.rail.configure(width=self.app.root.winfo_pixels('53p' if compact else '127p'))
+        if compact:
+            self.brand.pack_forget()
+        else:
+            self.brand.pack(side="left")
+        self.collapse.configure(text="展开导航" if compact else "收起导航")
+        for key, (row, icon, button, title, short) in self.nav_items.items():
+            if compact:
+                icon.pack_forget()
+            elif not icon.winfo_manager():
+                icon.pack(side="left", before=button, fill="y", ipadx=5)
+            button.configure(text=short if compact else title)
 
     @staticmethod
     def _wrap(labels, width):
         width = max(180, width)
         for label in labels:
-            if int(label.cget("wraplength")) != width:
+            if int(label.cget("wraplength") or 0) != width:
                 label.configure(wraplength=width)
 
     def button(self, parent, key, label, command):
@@ -135,28 +208,143 @@ class DesktopHome:
 
     def _build_overview(self, pane):
         app = self.app
-        hero = ttk.Frame(pane, style="Workspace.Hero.TFrame", padding=(18, 12))
+        hero = ttk.Frame(pane, style="Workspace.Hero.TFrame")
         hero.pack(fill="x", pady=(0, 12))
+        hero.columnconfigure(0, weight=3, uniform="hero")
+        hero.columnconfigure(1, weight=2, uniform="hero")
+        self.artwork = WhaleArtwork(hero)
+        self.artwork.grid(row=0, column=1, sticky="nsew")
+        copy = ttk.Frame(hero, style="Workspace.Hero.TFrame", padding=(18, 14))
+        copy.grid(row=0, column=0, sticky="nsew")
         self.stage = tk.StringVar(value="首次使用")
-        ttk.Label(hero, textvariable=self.stage, style="Workspace.Stage.TLabel", font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
-        heading = ttk.Label(hero, textvariable=self.title, style="Workspace.Heading.TLabel", font=("Microsoft YaHei UI", 16, "bold"), wraplength=780)
+        ttk.Label(copy, textvariable=self.stage, style="Workspace.Stage.TLabel", font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
+        heading = ttk.Label(copy, textvariable=self.title, style="Workspace.Heading.TLabel", wraplength=440,
+                            font=("Microsoft YaHei UI", 19, "bold"))
         heading.pack(anchor="w", pady=(3, 2))
-        hint = ttk.Label(hero, textvariable=self.hint, style="Workspace.Hint.TLabel", wraplength=780, justify="left")
+        hint = ttk.Label(copy, textvariable=self.hint, style="Workspace.Hint.TLabel", wraplength=440, justify="left")
         hint.pack(anchor="w")
-        hero.bind("<Configure>", lambda e: self._wrap((heading, hint), e.width - 40))
-        self.action_bar = ttk.Frame(hero, style="Workspace.Hero.TFrame")
+        copy.bind("<Configure>", lambda e: self._wrap((heading, hint), e.width - 42))
+        self.action_bar = ttk.Frame(copy, style="Workspace.Hero.TFrame")
         self.action_bar.pack(fill="x", pady=(10, 0))
         self.primary = ttk.Button(self.action_bar, style="Workspace.Primary.TButton", command=self._primary)
         self.primary.pack(side="left")
         if app.on_demo is not None:
-            self.demo = ttk.Button(self.action_bar, text="体验示例账本", command=app.on_demo)
+            self.demo = ttk.Button(self.action_bar, text="体验示例账本", style="Workspace.Ghost.TButton", command=app.on_demo)
             self.demo.pack(side="left", padx=(8, 0))
+        def size_banner(event):
+            # Leave enough width for both native focusable actions at larger
+            # Windows text scales. Very small windows keep the full workflow.
+            text_width = self.action_bar.winfo_reqwidth() + 42
+            show_art = event.width * .60 >= text_width
+            if show_art and not self.artwork.winfo_manager():
+                copy.grid_configure(columnspan=1)
+                self.artwork.grid()
+            elif not show_art and self.artwork.winfo_manager():
+                self.artwork.grid_remove()
+                copy.grid_configure(columnspan=2)
+        hero.bind("<Configure>", size_banner)
 
-        roster = ttk.Frame(pane)
+        self.metrics = ttk.Frame(pane)
+        self.metric_values = []
+        for col, (label, target) in enumerate((("本期总预算", "settings"), ("公共人均额度", "fees"), ("纳入管理", "people"))):
+            self.metrics.columnconfigure(col, weight=1, uniform="metric")
+            card = ttk.Frame(self.metrics, style="Workspace.Card.TFrame", padding=(12, 6))
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 3, 0 if col == 2 else 3))
+            ttk.Button(card, text=label + "  ›", style="Workspace.Metric.TButton", command=lambda t=target: self.go(t)).pack(anchor="w")
+            value = tk.StringVar()
+            self.metric_values.append(value)
+            number = ttk.Label(card, textvariable=value, style="Workspace.Value.TLabel", wraplength=200,
+                               font=("Microsoft YaHei UI", 18, "bold"))
+            number.pack(anchor="w")
+            card.bind("<Configure>", lambda e, field=number: field.configure(wraplength=max(40, e.width - 28)))
+
+        self.overview_body = ttk.Frame(pane)
+        self.overview_body.pack(fill='x')
+        panel = ttk.Frame(self.overview_body, padding=(15, 10), style='Workspace.Card.TFrame')
+        panel.pack(fill='x')
+        self.health = tk.StringVar()
+        self.health_note = tk.StringVar()
+        bar = ttk.Frame(panel, style='Workspace.Card.TFrame')
+        bar.pack(fill='x')
+        ttk.Label(bar, text='额度分布', style='Workspace.Value.TLabel', font=('Microsoft YaHei UI', 14, 'bold')).pack(side='left')
+        ttk.Button(bar, text='查看费用核对  ›', style='Workspace.Metric.TButton',
+                   command=lambda: self.go('fees')).pack(side='right')
+        self.bands = tk.Canvas(panel, height=8, highlightthickness=0, borderwidth=0, background='#35566a')
+        self.bands.pack(fill='x', pady=(12, 7))
+        self.band_counts = ()
+        self.bands.bind('<Configure>', self._draw_bands)
+        ttk.Label(panel, textvariable=self.health, style='Workspace.Caption.TLabel', wraplength=420).pack(anchor='w')
+        headings = ttk.Frame(pane)
+        headings.pack(fill='x', pady=(14, 2))
+        ttk.Label(headings, text='巡检与待办', font=('Microsoft YaHei UI', 14, 'bold')).pack(side='left')
+        ttk.Button(headings, text='查看运行日志  ›', style='Shell.Tool.TButton',
+                   command=lambda: self.go('activity')).pack(side='right')
+        tasks = ttk.Frame(pane, style='Workspace.Card.TFrame', padding=(15, 10))
+        tasks.pack(fill='x')
+        ttk.Label(tasks, textvariable=self.health_note, style='Workspace.Caption.TLabel', wraplength=430).pack(anchor='w')
+        actions = ttk.Frame(tasks, style='Workspace.Card.TFrame')
+        actions.pack(fill='x', pady=(7, 0))
+        for name, key in (('管理巡检', 'manage'), ('核实撤销', 'recovery'), ('团队网关', 'gateway')):
+            ttk.Button(actions, text=name, command=lambda k=key: self.go(k)).pack(side='left', padx=(0, 6))
+        self.attention = ttk.Frame(pane, padding=(15, 8), style='Workspace.Card.TFrame')
+        self.attention.columnconfigure(1, weight=1)
+        ttk.Label(self.attention, text='需要核对的人员', style='Workspace.Value.TLabel',
+                  font=('Microsoft YaHei UI', 12, 'bold')).grid(row=0, column=0, columnspan=2, sticky='w')
+        self.attention_rows = []
+        for idx in range(3):
+            target = ttk.Button(self.attention, style='Workspace.Metric.TButton',
+                                command=lambda n=idx: self._locate_attention(n))
+            state = ttk.Label(self.attention, style='Workspace.Caption.TLabel')
+            self.attention_rows.append((target, state))
+        self.attention_targets = []
+
+    def _locate_attention(self, index):
+        if index >= len(self.attention_targets):
+            return
+        name, tracking = self.attention_targets[index]
+        self.go('people')
+        self.people_query.set(tracking or name)
+        matches = [i for i, row in enumerate(self.app.rows)
+                   if row.get('name') == name and row.get('tracking_id') == tracking]
+        if len(matches) == 1:
+            iid = str(matches[0])
+            self.app.tree.selection_set(iid)
+            self.app.tree.see(iid)
+            self.app._selection()
+
+    def _draw_bands(self, _event=None):
+        self.bands.delete('band')
+        total = sum(self.band_counts)
+        if not total:
+            return
+        end = 0
+        width = self.bands.winfo_width()
+        for count, color in zip(self.band_counts, ('#46b6b0', '#ed9b66', '#889ab8')):
+            left = end
+            end += count
+            if count:
+                self.bands.create_rectangle(round(width * left / total), 0, round(width * end / total),
+                                            self.bands.winfo_height(), fill=color, width=0, tags='band')
+
+    def _build_people(self, pane):
+        app = self.app
+        roster = self.roster_header = ttk.Frame(pane)
         roster.pack(fill="x", pady=(0, 4))
         ttk.Label(roster, text="人员与额度", font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
         self.edit = self.button(roster, "edit", "填写两列表格", app.edit_people)
         self.edit.pack(side="right")
+        tools = ttk.Frame(pane)
+        tools.pack(fill='x', pady=(0, 6))
+        for i, (key, name, action) in enumerate((('excel', 'Excel / WPS', app.open_excel),
+                    ('import_people', '导入人员', app.import_people), ('template', '保存模板', app.save_template),
+                    ('check', '检查人员表', app.check_people))):
+            self.button(tools, key, name, action).grid(row=0, column=i, sticky='ew', padx=(0, 3))
+        search = ttk.Frame(pane)
+        search.pack(fill='x', pady=(0, 5))
+        ttk.Label(search, text='查找名称或 Tracking ID').pack(side='left')
+        self.people_query = tk.StringVar()
+        ttk.Entry(search, textvariable=self.people_query, width=18).pack(side='left', fill='x', expand=True, padx=6)
+        ttk.Button(search, text='清除', command=lambda: self.people_query.set('')).pack(side='right')
         summary = ttk.Label(pane, textvariable=self.roster_summary, style="Muted.TLabel", wraplength=820)
         summary.pack(anchor="w", pady=(0, 7))
         pane.bind("<Configure>", lambda e: self._wrap((summary,), e.width - 30), add=True)
@@ -179,7 +367,7 @@ class DesktopHome:
         app.tree.bind("<<TreeviewSelect>>", app._selection)
         self.empty = ttk.Label(grid, text="尚未添加人员", style="Workspace.Empty.TLabel")
         self.row_bar = ttk.Frame(pane)
-        self.row_bar.pack(fill="x", pady=(7, 0))
+        self.row_bar.pack(side="bottom", before=grid, fill="x", pady=(7, 0))
         self.row_menu = ttk.Menubutton(self.row_bar, text="选中 Key 的操作 ▾")
         self.row_menu.pack(side="right")
         menu = tk.Menu(self.row_menu, tearoff=False)
@@ -198,6 +386,38 @@ class DesktopHome:
         detail = ttk.Label(self.row_bar, textvariable=app.detail_var, wraplength=640, justify="left")
         detail.pack(side="left", fill="x", expand=True)
         self.row_bar.bind("<Configure>", lambda e: self._wrap((detail,), e.width - self.row_menu.winfo_reqwidth() - 20))
+        watch_writes(pane, self.people_query, self.filter_people)
+
+    def filter_people(self, *_args):
+        app = self.app
+        review = app.fee_review.data
+        query = self.people_query.get().casefold().strip()
+        ordered = []
+        for i, row in enumerate(app.rows):
+            iid = str(i)
+            exists = app.tree.exists(iid)
+            match = not query or any(query in str(row.get(field) or '').casefold() for field in ('name', 'tracking_id'))
+            if match:
+                ordered.append(iid)
+            if not match and exists:
+                app.tree.delete(iid)
+            elif match and not exists:
+                amount = '-1（跳过）' if row.get('amount') == -1 else amount_text(row.get('amount'))
+                evidence = review.rows[i] if review and i < len(review.rows) else None
+                cost, status = (review.expense(evidence), review.state(evidence)) if evidence is not None else ('', '')
+                app.tree.insert('', 'end', iid=iid, values=(row.get('name') or '（待填写）', amount,
+                    amount_text(row.get('share')), cost, status), tags=(review.tag(evidence),) if evidence is not None else ())
+        if tuple(ordered) != app.tree.get_children():
+            app.tree.set_children('', *ordered)
+        if self.people_query.get():
+            self.empty.configure(text='没有匹配的人员')
+        else:
+            self.empty.configure(text='尚未添加人员')
+        if app.tree.get_children():
+            self.empty.place_forget()
+        else:
+            self.empty.place(in_=app.tree, relx=.5, rely=.5, anchor='center')
+        app._selection()
 
     def _build_reports(self, pane):
         from .activity_report import ActivityReportFrame
@@ -210,71 +430,6 @@ class DesktopHome:
         app.activity_report = ActivityReportFrame(pane, on_locate=app._locate_report_operation)
         app.activity_report.pack(fill="both", expand=True)
         app.report_text = app.activity_report.raw_text
-
-    def _build_tools(self, pane):
-        app = self.app
-        tools = ttk.Notebook(pane)
-        tools.pack(fill="both", expand=True)
-        files = ttk.Frame(tools, padding=14)
-        platform = ttk.Frame(tools, padding=14)
-        settings = ttk.Frame(tools, padding=14)
-        for page, title in ((files, "账本与表格"), (platform, "平台与恢复"), (settings, "管理偏好")):
-            tools.add(page, text=title)
-
-        def group(root, title, commands):
-            ttk.Label(root, text=title, font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", pady=(6, 5))
-            row = ttk.Frame(root)
-            row.pack(fill="x", pady=(0, 6))
-            for index, (key, text, cmd) in enumerate(commands):
-                self.button(row, key, text, cmd).grid(row=index // 3, column=index % 3, sticky="ew", padx=(0, 6), pady=3)
-        group(files, "账本", (("folder", "选择数据文件夹", app.choose_folder), ("setup", "新建列表", app.setup),
-                             ("date", "统计方式", app.change_statistics_mode)))
-        path = ttk.Label(files, textvariable=app.path_var, wraplength=760)
-        path.pack(anchor="w")
-        summary = ttk.Label(files, textvariable=app.summary_var, wraplength=760)
-        summary.pack(anchor="w", pady=(4, 12))
-        files.bind("<Configure>", lambda e: self._wrap((path, summary), e.width - 30))
-        group(files, "人员表与账单", (("excel", "用 Excel/WPS 打开", app.open_excel),
-              ("import_people", "导入人员 Excel", app.import_people), ("template", "保存 Excel 模板", app.save_template),
-              ("check", "检查表格", app.check_people), ("import", "检查官方导出", app.import_billing)))
-        group(platform, "账户与费用", (("login", "连接示例控制台" if app.is_demo else "登录 / 重新登录", app.login),
-                                      ("collect", "立即读取费用", app.collect)))
-        group(platform, "账本恢复", (("responsibility", "管理准备 / 恢复", app.initialize_responsibility),
-              ("save_audit", "保存处理记录", app.retry_audit), ("account_ledger", "为当前账户建账本", app.resolve_account_mismatch)))
-        queue = ttk.Label(platform, textvariable=app.queue_summary_var, wraplength=760)
-        queue.pack(anchor="w", pady=(12, 3))
-        forecast = ttk.Label(platform, textvariable=app.forecast_summary_var, wraplength=760, style="Muted.TLabel")
-        forecast.pack(anchor="w")
-        platform.bind("<Configure>", lambda e: self._wrap((queue, forecast), e.width - 30))
-
-        ttk.Label(settings, text="自动管理间隔", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
-        row = ttk.Frame(settings)
-        row.pack(fill="x", pady=(5, 3))
-        app.poll_interval_var = tk.StringVar(value=str(app.poll_interval_seconds))
-        app.poll_interval_entry = ttk.Entry(row, textvariable=app.poll_interval_var, width=8)
-        app.poll_interval_entry.pack(side="left")
-        app.poll_interval_entry.bind("<Return>", lambda _event: app.apply_poll_interval())
-        ttk.Label(row, text="秒").pack(side="left", padx=5)
-        self.button(row, "poll_interval", "保存间隔", app.apply_poll_interval).pack(side="left")
-        app.poll_feedback_var = tk.StringVar(value=app.poll_preference_notice or "每轮处理完成后等待，可设置 1～3600 秒。")
-        feedback = ttk.Label(settings, textvariable=app.poll_feedback_var, style="Muted.TLabel", wraplength=760)
-        feedback.pack(anchor="w")
-        ttk.Label(settings, text="新表默认个人额度", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", pady=(14, 2))
-        row = ttk.Frame(settings)
-        row.pack(fill="x", pady=(3, 3))
-        ttk.Label(row, text="斩杀线（元）").pack(side="left")
-        app.kill_line_var = tk.StringVar(value=amount_text(app.table_defaults.kill_line))
-        ttk.Entry(row, textvariable=app.kill_line_var, width=12).pack(side="left", padx=5)
-        app.table_fill_var = tk.StringVar(value="-1（跳过管理）" if app.table_defaults.fill_mode == "skip" else "斩杀线")
-        ttk.Combobox(row, textvariable=app.table_fill_var, values=("-1（跳过管理）", "斩杀线"),
-                     width=14, state="readonly").pack(side="left", padx=5)
-        self.button(row, "table_defaults", "保存新表默认", app.apply_table_defaults).pack(side="left")
-        app.defaults_feedback_var = tk.StringVar(value=app.table_defaults_notice or "仅预填新表；已有个人额度按原值使用。")
-        defaults = ttk.Label(settings, textvariable=app.defaults_feedback_var, style="Muted.TLabel", wraplength=760)
-        defaults.pack(anchor="w")
-        settings.bind("<Configure>", lambda e: self._wrap((feedback, defaults), e.width - 30))
-        app.theme_button = ttk.Button(settings, command=app.cycle_theme)
-        app.theme_button.pack(anchor="w", pady=(18, 0))
 
     def _primary(self):
         app = self.app
@@ -302,6 +457,7 @@ class DesktopHome:
             self.status.set(f"本机模拟控制台   ·   管理{mode}")
         else:
             self.status.set(f"全自动管理{mode}")
+        self.state_badge.configure(style="Workspace.Active.TLabel" if app.observing else "Workspace.State.TLabel")
         self.stage.set("运行状态" if app.busy or app.observing or app.interrupting else "接下来")
         if action:
             if not self.primary.winfo_manager():
@@ -321,7 +477,7 @@ class DesktopHome:
             self.progress.pack(anchor="w")
         else:
             self.progress.pack_forget()
-        if app.config and action != "edit":
+        if app.config:
             self.edit.pack(side="right")
         else:
             self.edit.pack_forget()
@@ -331,11 +487,50 @@ class DesktopHome:
             latest = f"    ·    最近成功读费 {app.last_fee_read_at}（UTC+8）" if app.last_fee_read_at else ""
             recovery = app.recovery_status_text()
             attention = f"\n等待复查：{recovery}" if recovery else ""
-            self.roster_summary.set(f"纳入管理 {count} 人    ·    公共人均额度 ¥{amount_text(app.config.share)}    ·    {period}{latest}{attention}")
+            for value, text in zip(self.metric_values, (f"¥{amount_text(app.config.total_budget)}",
+                                  f"¥{amount_text(app.config.share)}", f"{count} 人")):
+                value.set(text)
+            if not self.metrics.winfo_manager():
+                self.metrics.pack(fill="x", before=self.overview_body, pady=(0, 10))
+            self.roster_summary.set(f"{period}{latest}{attention}")
         else:
+            self.metrics.pack_forget()
             self.roster_summary.set("新建名单后，这里会列出个人额度、公共额度、累计费用和当前状态。")
         if app.tree.get_children():
             self.empty.place_forget()
         else:
             self.empty.place(in_=app.tree, relx=.5, rely=.56, anchor="center")
         self.row_menu.configure(state="normal" if app.tree.selection() else "disabled")
+        review = app.fee_review.data
+        counts = [0, 0, 0]
+        attention = []
+        if review:
+            for row in review.rows:
+                if review.managed(row) and row.get('status') not in {'retired', 'absent_verified'}:
+                    state = review.state(row)
+                    band = 1 if review.candidate(row) else 0 if state == '额度内' else 2
+                    counts[band] += 1
+                    if band and len(attention) < len(self.attention_rows):
+                        attention.append((row, state))
+        self.attention_targets = [(row['name'], row.get('tracking_id')) for row, _ in attention]
+        for i, (target, label) in enumerate(self.attention_rows):
+            if i < len(attention):
+                row, state = attention[i]
+                name = row['name']
+                target.configure(text=(name if len(name) <= 20 else name[:19] + '…') + '  ›')
+                target.grid(row=i+1, column=0, sticky='w', pady=2, padx=(0, 12))
+                label.configure(text=state)
+                label.grid(row=i+1, column=1, sticky='e')
+            else:
+                target.grid_remove()
+                label.grid_remove()
+        if attention and not self.attention.winfo_manager():
+            self.attention.pack(fill='x', pady=(8, 0))
+        elif not attention:
+            self.attention.pack_forget()
+        self.band_counts = tuple(counts)
+        self.health.set(f'额度内 {counts[0]}　·　已达线 {counts[1]}　·　待核对 {counts[2]}' if sum(counts) else '尚无可统计的人员')
+        pending = sum(r.get('status') in {'recovery_pending', 'present_unresolved'} for r in app.rows)
+        self.health_note.set(f'待核实撤销 {pending} 项　·　' + (f'最近成功读费 {app.last_fee_read_at}（UTC+8）' if app.last_fee_read_at else '尚无成功读取记录'))
+        self._draw_bands()
+        self.operation_views.refresh()

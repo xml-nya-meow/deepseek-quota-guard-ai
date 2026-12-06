@@ -206,20 +206,27 @@ namespace DeepSeekQuotaSetup {
                 string name = i == 0 ? Title : Title + " (" + (i + 1) + ")";
                 string path = Path.Combine(desktop, name + ".lnk");
                 if (File.Exists(path) || Directory.Exists(path)) {
+                    dynamic existing;
                     try {
                         Plain(path);
-                        dynamic existing = shell.CreateShortcut(path);
+                        existing = shell.CreateShortcut(path);
                         string previous = existing.TargetPath;
-                        if (!string.IsNullOrEmpty(previous) && Same(previous, target)
-                                && (string)existing.Arguments == "--launch-installed") return;
-                    } catch (Exception) { /* An unrelated shortcut is left in place. */ }
-                    continue;
+                        if (string.IsNullOrEmpty(previous) || !Same(previous, target)
+                                || (string)existing.Arguments != "--launch-installed") continue;
+                    } catch (Exception) { continue; } // Leave unrelated entries in place.
+                    string icon = existing.IconLocation;
+                    if (string.IsNullOrEmpty(icon) || icon.StartsWith(",", StringComparison.Ordinal)) {
+                        existing.IconLocation = target + ",0";
+                        existing.Save();
+                    }
+                    return;
                 }
                 string temporary = Temporary(desktop, ".lnk");
                 try {
                     dynamic link = shell.CreateShortcut(temporary);
                     link.TargetPath = target;
                     link.Arguments = "--launch-installed";
+                    link.IconLocation = target + ",0";
                     link.WorkingDirectory = paths.Program;
                     link.Description = Title;
                     link.Save();
@@ -481,6 +488,11 @@ namespace DeepSeekQuotaSetup {
         internal bool Ok { get; private set; }
         internal InstallForm(string version, string path) {
             Text = "安装 DeepSeek 额度管理";
+            using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.ico")) {
+                if (resource != null) {
+                    using (var image = new Icon(resource)) Icon = (Icon)image.Clone();
+                }
+            }
             Font = SystemFonts.MessageBoxFont;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;

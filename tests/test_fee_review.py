@@ -19,6 +19,27 @@ def review(rows):
 
 
 class FeeReviewTests(unittest.TestCase):
+    def test_amount_source_and_management_filters_follow_the_displayed_snapshot(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
+        frame = FeeReviewFrame(root)
+        rows = [ledger_row(1), ledger_row(2, complete=False), ledger_row(3, status="skipped", amount=-1),
+                dict(ledger_row(4, status="unassigned", amount=0, spent=None), name="", tracking_id="")]
+        data = review(rows)
+        frame.show(data)
+        self.assertEqual([frame.tree.set(str(i), "source") for i in range(4)],
+                         ["本轮账单", "本轮账单 · 已知下界", "历史记录", "未查询"])
+        frame.filter.set("历史金额")
+        self.assertEqual(frame.tree.get_children(), ("2",))
+        frame.filter.set("纳入管理")
+        self.assertEqual(frame.tree.get_children(), ("0", "1"))
+        frame.show(replace(data, fees_current=False))
+        self.assertEqual(frame.tree.set("0", "source"), "历史记录")
+        self.assertEqual(frame.tree.set("1", "source"), "历史记录 · 已知下界")
+        self.assertIn("永久撤销", frame.budget.get())
+
     def test_current_unknown_lower_bound_and_public_zero_follow_real_rules(self):
         rows = [ledger_row(1, status="triggered", spent=11),
                 ledger_row(2, status="triggered", spent=11, complete=False),

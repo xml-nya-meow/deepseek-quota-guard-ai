@@ -773,7 +773,7 @@ class App:
             self.tree.set(iid, "spent", review.expense(row))
             self.tree.set(iid, "status", review.state(row))
             self.tree.item(iid, tags=(review.tag(row),))
-        self._selection()
+        self.desktop.filter_people()
         if select:
             self.review_tabs.select(self.fee_review)
             self.main_content.canvas.yview_moveto(0)
@@ -1528,7 +1528,8 @@ class App:
                 for index, row in enumerate(self.rows):
                     if (row.get('tracking_id') == tracking_id and row.get('operation_id') == operation_id
                             and row.get('status') in {'recovery_pending', 'present_unresolved'}):
-                        self.review_tabs.select(self.overview_tab)
+                        self.desktop.people_query.set('')
+                        self.review_tabs.select(self.people_tab)
                         self.tree.selection_set(str(index))
                         self.tree.focus(str(index))
                         self.tree.see(str(index))

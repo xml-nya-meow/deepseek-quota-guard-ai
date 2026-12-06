@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .core import DataStore, GuardError
+from .window_layout import watch_writes
 
 
 ACTION_LABELS = {
@@ -119,36 +120,67 @@ class ActivityReportFrame(ttk.Frame):
     """Shows recent events and every currently unresolved original operation."""
 
     def __init__(self, parent, *, on_locate):
-        super().__init__(parent)
+        super().__init__(parent, padding=(8, 4))
         self.on_locate = on_locate
         self._events = {}
         self._unresolved = set()
         self._ledger = None
-        self.rowconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
         self.columnconfigure(0, weight=1)
-        self.tree = ttk.Treeview(self, columns=("when", "target", "event"),
-                                 show="headings", selectmode="browse", height=6)
-        for name, title, width in (("when", "记录时间", 195), ("target", "对象", 130), ("event", "处理进展", 285)):
+        heading = ttk.Frame(self)
+        heading.grid(row=0, column=0, sticky="ew")
+        ttk.Label(heading, text="运行日志", style="Title.TLabel").pack(side="left")
+        self.record_count = tk.StringVar(self)
+        ttk.Label(heading, textvariable=self.record_count, style="Muted.TLabel").pack(side="right")
+        tools = ttk.Frame(self)
+        tools.grid(row=1, column=0, sticky="ew", pady=(4, 8))
+        tools.columnconfigure(2, weight=1)
+        self.view_filter = tk.StringVar(self, "全部")
+        self.search = tk.StringVar(self)
+        ttk.Combobox(tools, textvariable=self.view_filter, state="readonly", width=13,
+                     values=("全部", "待核实", "费用与额度", "操作与恢复", "账本变更")).grid(row=0, column=0)
+        ttk.Label(tools, text="名称 / 记录或操作编号").grid(row=0, column=1, padx=8)
+        ttk.Entry(tools, textvariable=self.search, width=12).grid(row=0, column=2, sticky="ew")
+        body = ttk.Frame(self)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=3)
+        table = ttk.Frame(body)
+        table.grid(row=0, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(table, columns=("when", "target", "event"),
+                                 show="headings", selectmode="browse", height=9)
+        for name, title, width in (("when", "记录时间", 165), ("target", "对象", 100), ("event", "处理进展", 210)):
             self.tree.heading(name, text=title)
-            self.tree.column(name, width=width, minwidth=78, stretch=name != "when", anchor="w")
+            self.tree.column(name, width=width, minwidth=78, stretch=True, anchor="w")
         self.tree.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=scroll.set)
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        inspector = ttk.LabelFrame(body, text="记录详情", padding=(9, 5))
+        inspector.grid(row=1, column=0, sticky="nsew", pady=(7, 0))
+        inspector.columnconfigure(0, weight=1)
+        self.record_title = tk.StringVar(self)
+        title = ttk.Label(inspector, textvariable=self.record_title, justify="left",
+                          font=("Microsoft YaHei UI", 12, "bold"), wraplength=240)
+        title.grid(row=0, column=0, sticky="w")
         self.summary = tk.StringVar(self)
-        ttk.Label(self, textvariable=self.summary, justify="left", wraplength=760).grid(
-            row=1, column=0, sticky="ew", pady=(5, 0))
+        summary = ttk.Label(inspector, textvariable=self.summary, justify="left", wraplength=240)
+        summary.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self.reference = tk.StringVar(self)
-        self.reference_field = ttk.Entry(self, textvariable=self.reference, state="readonly")
+        self.reference_field = ttk.Entry(inspector, textvariable=self.reference, state="readonly", width=12)
         self.reference_field.grid(row=2, column=0, sticky="ew", pady=(2, 3))
-        self.actions = ttk.Frame(self)
+        self.actions = ttk.Frame(inspector)
         self.actions.grid(row=3, column=0, sticky="ew")
         self.locate = ttk.Button(self.actions, text="定位待核实人员", command=self._locate)
         self.locate.pack(side="left")
         self.expanded = tk.BooleanVar(self, False)
         ttk.Checkbutton(self.actions, text="展开原始记录", variable=self.expanded,
                         command=self._toggle_raw).pack(side="left", padx=(8, 0))
-        self.timeline = ttk.LabelFrame(self, text="同一操作的时间线", padding=(4, 2))
+        self.timeline = ttk.LabelFrame(inspector, text="同一操作的时间线", padding=(4, 2))
         self.timeline.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.timeline_text = tk.Text(self.timeline, width=1, height=5, wrap="word",
                                      state="disabled", font="TkDefaultFont")
@@ -156,8 +188,8 @@ class ActivityReportFrame(ttk.Frame):
         self.timeline_text.configure(yscrollcommand=timeline_scroll.set)
         timeline_scroll.pack(side="right", fill="y")
         self.timeline_text.pack(fill="both", expand=True)
-        self.raw_frame = ttk.Frame(self)
-        self.raw_text = tk.Text(self.raw_frame, height=5, wrap="word", state="disabled")
+        self.raw_frame = ttk.Frame(inspector)
+        self.raw_text = tk.Text(self.raw_frame, width=1, height=6, wrap="word", state="disabled")
         raw_scroll = ttk.Scrollbar(self.raw_frame, orient="vertical", command=self.raw_text.yview)
         self.raw_text.configure(yscrollcommand=raw_scroll.set)
         raw_scroll.pack(side="right", fill="y")
@@ -166,6 +198,26 @@ class ActivityReportFrame(ttk.Frame):
         self.raw_frame.grid_remove()
         self.tree.bind("<<TreeviewSelect>>", self._selected)
         self.clear()
+        watch_writes(self, self.search, self._render)
+        watch_writes(self, self.view_filter, self._render)
+        wide = False
+
+        def arrange(event):
+            nonlocal wide
+            side_by_side = event.width >= body.winfo_pixels("620p")
+            if wide != side_by_side:
+                wide = side_by_side
+                body.columnconfigure(1, weight=2 if wide else 0)
+                inspector.grid_configure(row=0 if wide else 1, column=1 if wide else 0,
+                                         padx=(10, 0) if wide else 0, pady=0 if wide else (7, 0))
+
+        def wrap(event):
+            width = max(160, event.width - 28)
+            if int(summary.cget("wraplength")) != width:
+                summary.configure(wraplength=width)
+                title.configure(wraplength=width)
+        body.bind("<Configure>", arrange)
+        inspector.bind("<Configure>", wrap)
 
     def _toggle_raw(self):
         if self.expanded.get():
@@ -177,8 +229,12 @@ class ActivityReportFrame(ttk.Frame):
         self.expanded.set(False)
         self._toggle_raw()
         self.show([], [], ledger=None)
+        self.search.set("")
+        self.view_filter.set("全部")
 
     def show(self, events, unresolved, *, ledger, read_operation=None):
+        unresolved = tuple(unresolved)
+        self.pending_snapshot = ledger, unresolved
         selection = self.tree.selection() if self._ledger == ledger else ()
         self._ledger = ledger
         self._read_operation = read_operation
@@ -189,14 +245,36 @@ class ActivityReportFrame(ttk.Frame):
         records.update({str(e["id"]): e for e in events})
         self._unresolved = {str(e["id"]) for e in unresolved}
         self._events = records
+        self._render(selection=selection)
+
+    def _render(self, *_change, selection=None):
+        selection = self.tree.selection() if selection is None else selection
         self.tree.delete(*self.tree.get_children())
-        order = sorted(records, key=int, reverse=True)
-        for iid in order:
-            event = records[iid]
+        order = []
+        query = self.search.get().casefold().strip()
+        category = self.view_filter.get()
+        for iid in sorted(self._events, key=int, reverse=True):
+            event = self._events[iid]
+            kind = str(event.get("kind") or "")
+            operation = event_operation(event)
+            financial = kind in {"snapshot", "quota_triggered"}
+            action = bool(operation) or kind == "action" or kind.startswith("responsibility_")
+            if ((category == "待核实" and iid not in self._unresolved)
+                    or (category == "费用与额度" and not financial)
+                    or (category == "操作与恢复" and not action)
+                    or (category == "账本变更" and (financial or action))):
+                continue
+            title = event_title(event)
+            searchable = (iid, "#" + iid, event.get("name") or "账本", title, operation or "",
+                          event.get("tracking_id") or "", event.get("source_id") or "")
+            if query and not any(query in str(field).casefold() for field in searchable):
+                continue
+            order.append(iid)
             stamp = str(event.get("created") or "").replace("T", " ", 1)
             self.tree.insert("", "end", iid=iid, values=(
-                stamp, event.get("name") or "账本", event_title(event)))
-        previous = next((iid for iid in selection if iid in records), None)
+                stamp, event.get("name") or "账本", title), tags=("unknown",) if iid in self._unresolved else ())
+        self.record_count.set(f"显示 {len(order)} / {len(self._events)} 条　·　待核实 {len(self._unresolved)} 条")
+        previous = next((iid for iid in selection if iid in order), None)
         focused = previous or next((iid for iid in order if iid in self._unresolved), None)
         focused = focused or next(iter(order), None)
         if focused:
@@ -215,10 +293,12 @@ class ActivityReportFrame(ttk.Frame):
         rows, caption = self._operation_rows(operation) if operation else ([], "")
         read_only = DataStore._read_only_operation([event for event in rows if event.get("kind") == "action"])
         display = record
-        if read_only and record.get("kind") == "action":
+        if read_only and record and record.get("kind") == "action":
             display = {**record, "read_only": True}
             self.tree.set(iid, "event", event_title(display))
-        detail = event_detail(display) if display else "暂无处理记录。"
+        self.record_title.set(event_title(display) if display else "")
+        detail = event_detail(display) if display else (
+            "没有符合筛选条件的记录。" if self._events else "本账本还没有处理记录。")
         evidence = record.get("evidence") if record else None
         if isinstance(evidence, dict):
             detail += "　" + fee_facts(evidence) + "。"
@@ -293,6 +373,9 @@ class ActivityReportFrame(ttk.Frame):
             self.on_locate(event.get("operation_id"), event["tracking_id"])
         elif self._unresolved:
             iid = max(self._unresolved, key=int)
+            if not self.tree.exists(iid):
+                self.search.set("")
+                self.view_filter.set("待核实")
             self.tree.selection_set(iid)
             self.tree.see(iid)
             self._selected()

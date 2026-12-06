@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .core import DataStore
+from .whale_art import DEEP_SEA
 
 try:
     import winreg
@@ -20,18 +21,18 @@ _WINDOWS_THEME_KEY = r'Software\Microsoft\Windows\CurrentVersion\Themes\Personal
 
 PALETTES = {
     'light': {
-        'background': '#f3f4f6', 'panel': '#ffffff', 'input': '#ffffff',
-        'text': '#17212f', 'muted': '#526174', 'warning': '#87510b',
-        'danger': '#a52323', 'disabled': '#677384', 'disabled_background': '#e6e9ee',
-        'border': '#abb5c3', 'button': '#ffffff', 'hover': '#e2eaf4',
-        'selection': '#1769a7', 'selection_text': '#ffffff', 'focus': '#1769a7',
+        'background': '#edf4f7', 'panel': '#ffffff', 'input': '#ffffff',
+        'text': '#112c41', 'muted': '#466274', 'warning': '#825007',
+        'danger': '#aa2a3c', 'disabled': '#617786', 'disabled_background': '#dce7ed',
+        'border': '#b4cad3', 'button': '#f7fbfc', 'hover': '#dcecf1',
+        'selection': '#066480', 'selection_text': '#ffffff', 'focus': '#007c9b',
     },
     'dark': {
-        'background': '#171b22', 'panel': '#202630', 'input': '#111820',
-        'text': '#eef2f7', 'muted': '#b5c1d0', 'warning': '#f5c16c',
-        'danger': '#ff9292', 'disabled': '#a0acbc', 'disabled_background': '#29313d',
-        'border': '#566477', 'button': '#2c3542', 'hover': '#3a485b',
-        'selection': '#255f9f', 'selection_text': '#ffffff', 'focus': '#82b8ff',
+        'background': '#0d1d2c', 'panel': '#162b3d', 'input': '#0c2030',
+        'text': '#edf6fb', 'muted': '#abc2d2', 'warning': '#ffd08a',
+        'danger': '#ff9ba7', 'disabled': '#93aaba', 'disabled_background': '#243b4b',
+        'border': '#395567', 'button': '#1d3547', 'hover': '#294b60',
+        'selection': '#116783', 'selection_text': '#ffffff', 'focus': '#71d8e5',
     },
 }
 
@@ -108,23 +109,51 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
                     foreground=p['text'], background=p['background'])
     style.configure('Muted.TLabel', foreground=p['muted'], background=p['background'])
     style.configure('Warn.TLabel', foreground=p['warning'], background=p['background'])
-    banner = '#e5eff6' if theme == 'light' else '#203447'
-    ink = '#19465d' if theme == 'light' else '#cce6fc'
-    style.configure('Workspace.Hero.TFrame', background=banner)
-    style.configure('Workspace.Stage.TLabel', background=banner, foreground=ink,
+    style.configure('Workspace.Hero.TFrame', background=DEEP_SEA)
+    style.configure('Workspace.Stage.TLabel', background=DEEP_SEA, foreground='#8ae4ea',
+                    font=('Microsoft YaHei UI', 9, 'bold'))
+    style.configure('Workspace.Heading.TLabel', background=DEEP_SEA, foreground='#f5fbff',
+                    font=('Microsoft YaHei UI', 19, 'bold'))
+    style.configure('Workspace.Hint.TLabel', background=DEEP_SEA, foreground='#c7e1f0')
+    style.configure('Workspace.Card.TFrame', background=p['panel'])
+    style.configure('Workspace.Caption.TLabel', background=p['panel'], foreground=p['muted'],
+                    font=('Microsoft YaHei UI', 9))
+    style.configure('Workspace.Value.TLabel', background=p['panel'], foreground=p['text'],
+                    font=('Microsoft YaHei UI', 16, 'bold'))
+    style.configure('Workspace.State.TLabel', background=p['panel'], foreground=p['muted'],
                     font=('Microsoft YaHei UI', 10, 'bold'))
-    style.configure('Workspace.Heading.TLabel', background=banner, foreground=p['text'],
-                    font=('Microsoft YaHei UI', 18, 'bold'))
-    style.configure('Workspace.Hint.TLabel', background=banner, foreground=ink)
-    style.configure('Workspace.State.TLabel', background=banner, foreground=ink,
+    style.configure('Workspace.Active.TLabel', background='#c8efe7' if theme == 'light' else '#16463e',
+                    foreground='#0c6156' if theme == 'light' else '#a5f2da',
                     font=('Microsoft YaHei UI', 10, 'bold'))
     style.configure('Workspace.Empty.TLabel', background=p['panel'], foreground=p['muted'])
-    style.configure('Workspace.Primary.TButton', background=p['selection'], foreground='#ffffff',
-                    padding=(14, 6), font=('Microsoft YaHei UI', 10, 'bold'))
+    rail = '#0b2239'
+    selected = '#16536b'
+    style.configure('Shell.Rail.TFrame', background=rail)
+    style.configure('Shell.Selected.TFrame', background=selected)
+    style.configure('Shell.Rail.TLabel', background=rail, foreground='#effbff')
+    style.configure('Shell.Icon.TLabel', background=rail, foreground='#8db9cd')
+    style.configure('Shell.ChosenIcon.TLabel', background=selected, foreground='#7ce5e2')
+    for name, color, ink in (('Shell.Nav.TButton', rail, '#c5d8e2'),
+                             ('Shell.Selected.TButton', selected, '#ffffff')):
+        style.configure(name, padding=(5, 8), anchor='w', relief='flat', borderwidth=0,
+                        background=color, foreground=ink, focuscolor='#73c9d7',
+                        lightcolor=color, darkcolor=color, bordercolor=color)
+        style.map(name, background=[('pressed', '#134759'), ('active', '#1a435d')],
+                  foreground=[('active', '#ffffff')])
+    style.configure('Shell.Tool.TButton', padding=(6, 4))
+    style.configure('Workspace.Metric.TButton', padding=(0, 2), anchor='w',
+                    relief='flat', borderwidth=0, background=p['panel'],
+                    foreground=p['muted'], lightcolor=p['panel'], darkcolor=p['panel'])
+    style.map('Workspace.Metric.TButton', background=[('active', p['hover'])])
+    style.configure('Workspace.Primary.TButton', background='#7de6e0', foreground='#092e3c',
+                    bordercolor='#7de6e0', lightcolor='#7de6e0', darkcolor='#7de6e0',
+                    focuscolor='#0c5368', padding=(14, 6), font=('Microsoft YaHei UI', 10, 'bold'))
     style.map('Workspace.Primary.TButton',
-              background=[('disabled', p['disabled_background']), ('pressed', '#144a74'),
-                          ('active', '#205e8a')],
-              foreground=[('disabled', p['disabled']), ('active', '#ffffff')])
+              background=[('disabled', p['disabled_background']), ('pressed', '#56c8c7'),
+                          ('active', '#aefff7')], foreground=[('disabled', p['disabled'])])
+    style.configure('Workspace.Ghost.TButton', background='#16344a', foreground='#e6f7fd',
+                    lightcolor='#355773', darkcolor='#355773', bordercolor='#355773', padding=(10, 6))
+    style.map('Workspace.Ghost.TButton', background=[('pressed', '#142e43'), ('active', '#28506a')])
     style.configure('TLabelframe', background=p['background'], bordercolor=p['border'])
     style.configure('TLabelframe.Label', background=p['background'], foreground=p['text'])
 
@@ -162,9 +191,9 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
                     bordercolor=p['border'], font=('Microsoft YaHei UI', 10, 'bold'))
     style.map('Treeview.Heading', background=[('active', p['hover'])])
     style.configure('TNotebook', background=p['background'], bordercolor=p['border'])
-    style.configure('TNotebook.Tab', background=p['button'], foreground=p['muted'], padding=(10, 5))
-    style.map('TNotebook.Tab', background=[('selected', p['panel']), ('active', p['hover'])],
-              foreground=[('selected', p['text']), ('active', p['text'])])
+    style.configure('TNotebook.Tab', background=p['button'], foreground=p['muted'], padding=(10, 6))
+    style.map('TNotebook.Tab', background=[('selected', p['selection']), ('active', p['hover'])],
+              foreground=[('selected', p['selection_text']), ('active', p['text'])])
     for name in ('Vertical.TScrollbar', 'Horizontal.TScrollbar'):
         style.configure(name, background=p['button'], troughcolor=p['background'],
                         arrowcolor=p['text'], bordercolor=p['border'])

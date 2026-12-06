@@ -341,7 +341,7 @@ class RecoveryGuiTests(_LedgerFixture, unittest.TestCase):
         self.app.activity_report.locate.invoke()
         self.assertEqual(self.app.selected()['tracking_id'], self.target)
         self.assertEqual(self.app.selected()['operation_id'], 'recovery-operation')
-        self.assertEqual(self.app.review_tabs.select(), str(self.app.overview_tab))
+        self.assertEqual(self.app.review_tabs.select(), str(self.app.people_tab))
         self.assertEqual(self.app.browser.calls, [])
         self.assertEqual(self.store.events(), before)
 

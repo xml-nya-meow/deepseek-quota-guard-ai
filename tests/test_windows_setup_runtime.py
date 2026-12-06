@@ -33,6 +33,9 @@ class WindowsSetupTests(unittest.TestCase):
                 zipped.writestr(prefix + 'BUILD-INFO.json', json.dumps({
                     'application_version': version, 'build_commit': str(revision) * 40}))
                 zipped.writestr(prefix + 'DeepSeekQuotaGuardAI.exe', 'synthetic release ' + version)
+                if revision == 2:
+                    icon = Path(__file__).resolve().parents[1] / 'quota_guard/assets/whale-icon.ico'
+                    zipped.write(icon, prefix + '_internal/quota_guard/assets/' + icon.name)
                 for folder in ('operator-ai/', 'local-ai/'):
                     zipped.writestr(prefix + folder + 'asset-lock.json', '{}')
                 zipped.writestr(prefix + 'operator-ai/model.gguf', b'fixture model')
@@ -87,6 +90,29 @@ class WindowsSetupTests(unittest.TestCase):
         identity = asset.stat().st_ino, asset.stat().st_mtime_ns
         self.install(new[0])
         self.assertEqual((asset.stat().st_ino, asset.stat().st_mtime_ns), identity)
+
+    def test_upgrading_an_unbranded_install_updates_the_shortcut_launcher_and_setup_icons(self):
+        from tools.verify_windows_install import verify_executable_icon
+
+        old, new = self.versions
+        self.install(old[0])
+        link, = (self.root / 'Desktop').glob('*.lnk')
+        env = {**os.environ, 'DQG_QA_LINK':str(link)}
+        command = "$link=(New-Object -ComObject WScript.Shell).CreateShortcut($env:DQG_QA_LINK); "
+        # The original installer left IconLocation unspecified.
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                        command + "$link.IconLocation=',0'; $link.Save()"], env=env, timeout=30, check=True)
+        self.install(new[0])
+        icon = self.program / 'versions' / new[1] / '_internal/quota_guard/assets/whale-icon.ico'
+        launcher = self.program / 'Launch.exe'
+        for executable in (new[0], launcher):
+            sizes = verify_executable_icon(executable, icon)
+            self.assertTrue({16, 32, 256}.issubset(sizes))
+        command += "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $link.IconLocation"
+        location = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+                                           encoding='utf-8-sig', env=env, timeout=30)
+        target, index = location.strip().rsplit(',', 1)
+        self.assertEqual((Path(target), int(index)), (launcher, 0))
 
     def test_corrupt_update_keeps_original_activation_and_unknown_directory(self):
         old, new = self.versions

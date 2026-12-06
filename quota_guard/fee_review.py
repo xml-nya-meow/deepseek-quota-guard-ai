@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .core import eligible_for_automatic_action
+from .window_layout import watch_writes
 
 
 def amount_text(value) -> str:
@@ -90,12 +91,26 @@ class FeeReviewData:
         if row.get("spent") is None:
             return "未查询" if row.get("status") in {"skipped", "unassigned"} else "未知"
         amount = amount_text(row["spent"])
-        historical = not self.fees_current or row.get("status") in {"retired", "skipped", "unassigned"}
+        historical = self.historical(row)
         if row.get("spent_is_lower_bound"):
             return f"≥ {amount}（历史下界）" if historical else f"≥ {amount}（下界）"
         if historical:
             return f"{amount}（历史）"
         return amount
+
+    def historical(self, row):
+        return not self.fees_current or row.get("status") in {"retired", "skipped", "unassigned"}
+
+    def source(self, row):
+        if row.get("spent") is None:
+            return self.expense(row)
+        historical = self.historical(row)
+        label = "历史记录" if historical else "本轮账单"
+        if row.get("spent_is_lower_bound"):
+            return label + " · 已知下界"
+        if not historical and row.get("complete") is not True:
+            return label + " · 覆盖待补全"
+        return label
 
     def detail(self, row):
         facts = [self.state(row), *(row.get("reasons") or ())]
@@ -111,15 +126,14 @@ class FeeReviewData:
             else:
                 facts.append("旧记录没有保存完整规则依据")
         if row.get("start_date") and row.get("end_date"):
-            prefix = "本次" if self.identity_current else "上次"
-            facts.append(f"{prefix}查询期间为 {row['start_date']} 至 {row['end_date']}（UTC+8）")
+            facts.append(f"账单查询期间为 {row['start_date']} 至 {row['end_date']}（UTC+8）")
         return "。".join(facts)
 
 
 class FeeReviewFrame(ttk.Frame):
     """A passive view. All amounts, IDs and evidence originate in the caller."""
 
-    FILTERS = ("全部", "已达线", "费用待补全", "跳过", "待核实原操作")
+    FILTERS = ("全部", "纳入管理", "已达线", "费用待补全", "历史金额", "待核实原操作", "跳过")
 
     def __init__(self, parent, *, on_start=None):
         super().__init__(parent, padding=(14, 10))
@@ -137,45 +151,48 @@ class FeeReviewFrame(ttk.Frame):
         self.values = [tk.StringVar(self, "—") for _ in range(4)]
         heading = ttk.Frame(self)
         heading.grid(row=0, column=0, sticky="ew")
-        ttk.Label(heading, text="费用与额度核对", font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
+        ttk.Label(heading, text="费用核对", style="Title.TLabel").pack(side="left")
         self.start_button = None
         if on_start is not None:
-            self.start_button = ttk.Button(heading, text="启动全自动管理", command=on_start)
+            self.start_button = ttk.Button(heading, text="启动全自动管理", command=on_start,
+                                          style="Workspace.Primary.TButton")
             self.start_button.pack(side="right")
-        context = ttk.Label(self, textvariable=self.context, wraplength=850, justify="left")
+        context = ttk.Label(self, textvariable=self.context, style="Muted.TLabel", wraplength=650, justify="left")
         context.grid(row=1, column=0, sticky="w", pady=(3, 4))
         body = ttk.Frame(self)
         body.grid(row=2, column=0, sticky="ew", pady=(2, 6))
-        for index, label in enumerate(("纳入管理", "跳过", "费用待补全", "达线待处理")):
+        cards = []
+        for index, label in enumerate(("纳入管理", "跳过", "费用待补全", "已达线")):
             body.columnconfigure(index, weight=1, uniform="metric")
-            group = ttk.Frame(body, padding=(6, 1))
-            group.grid(row=0, column=index, sticky="ew")
-            ttk.Label(group, text=label, style="Muted.TLabel").pack(anchor="w")
-            ttk.Label(group, textvariable=self.values[index], font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
+            group = ttk.Frame(body, style="Workspace.Card.TFrame", padding=(12, 7))
+            group.grid(row=0, column=index, sticky="ew", padx=(0, 4))
+            ttk.Label(group, text=label, style="Workspace.Caption.TLabel").pack(anchor="w")
+            ttk.Label(group, textvariable=self.values[index], style="Workspace.Value.TLabel").pack(anchor="w")
+            cards.append(group)
         info = ttk.Frame(self)
         info.grid(row=3, column=0, sticky="ew")
-        budget = ttk.Label(info, textvariable=self.budget, wraplength=850, justify="left")
+        budget = ttk.Label(info, textvariable=self.budget, wraplength=650, justify="left")
         budget.pack(anchor="w")
         coverage = ttk.Label(info, textvariable=self.coverage, style="Muted.TLabel", wraplength=850, justify="left")
         coverage.pack(anchor="w")
         tools = ttk.Frame(self)
         tools.grid(row=4, column=0, sticky="ew", pady=(8, 5))
-        ttk.Label(tools, text="查看").pack(side="left")
-        ttk.Combobox(tools, textvariable=self.filter, values=self.FILTERS,
-                     state="readonly", width=15).pack(side="left", padx=(5, 12))
-        ttk.Label(tools, text="名称或 Tracking ID").pack(side="left")
-        ttk.Entry(tools, textvariable=self.search, width=25).pack(side="left", padx=(5, 8))
-        ttk.Label(tools, textvariable=self.shown, style="Muted.TLabel").pack(side="right")
+        tools.columnconfigure(2, weight=1)
+        ttk.Combobox(tools, textvariable=self.filter, values=self.FILTERS, state="readonly",
+                     width=13).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(tools, text="名称 / Tracking ID").grid(row=0, column=1, sticky="w")
+        ttk.Entry(tools, textvariable=self.search, width=12).grid(row=0, column=2, sticky="ew", padx=(5, 8))
+        ttk.Label(tools, textvariable=self.shown, style="Muted.TLabel").grid(row=0, column=3)
         table = ttk.Frame(self)
         table.grid(row=5, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
-        columns = ("name", "spent", "personal", "public", "state")
+        columns = ("name", "spent", "personal", "public", "state", "source")
         self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse", height=7)
-        for col, title, width in zip(columns, ("Key 名称", "累计费用（元）", "个人额度（元）", "公共额度（元）", "本次核对"),
-                                     (190, 165, 125, 125, 170)):
+        for col, title, width in zip(columns, ("Key 名称", "累计费用（元）", "个人额度", "公共额度", "核对结果", "金额来源"),
+                                     (150, 145, 90, 90, 185, 145)):
             self.tree.heading(col, text=title)
-            self.tree.column(col, width=width, minwidth=85, anchor="w" if col in {"name", "state"} else "e")
+            self.tree.column(col, width=width, minwidth=75, anchor="w" if col in {"name", "state", "source"} else "e")
         self.tree.grid(row=0, column=0, sticky="nsew")
         vertical = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
@@ -183,20 +200,29 @@ class FeeReviewFrame(ttk.Frame):
         horizontal.grid(row=1, column=0, sticky="ew")
         self.tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         self.tree.bind("<<TreeviewSelect>>", self._select)
-        identity = ttk.Frame(self)
-        identity.grid(row=6, column=0, sticky="ew", pady=(6, 2))
-        ttk.Label(identity, text="Tracking ID").pack(side="left")
-        ttk.Entry(identity, textvariable=self.target_id, state="readonly").pack(side="left", fill="x", expand=True, padx=(8, 0))
-        detail = ttk.Label(self, textvariable=self.detail, wraplength=850, justify="left")
-        detail.grid(row=7, column=0, sticky="w")
+        evidence = ttk.LabelFrame(self, text="选中 Key 的核对依据", padding=(8, 5))
+        evidence.grid(row=6, column=0, sticky="ew", pady=(8, 0))
+        evidence.columnconfigure(1, weight=1)
+        detail = ttk.Label(evidence, textvariable=self.detail, wraplength=650, justify="left")
+        detail.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ttk.Label(evidence, text="Tracking ID", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Entry(evidence, textvariable=self.target_id, state="readonly").grid(row=1, column=1, sticky="ew", padx=(8, 0))
+        self._card_columns = 4
+
         def wrap(event):
             width = max(180, event.width - 32)
+            cols = 2 if width < self.winfo_pixels("350p") else 4
+            if cols != self._card_columns:
+                self._card_columns = cols
+                for index, card in enumerate(cards):
+                    card.grid_configure(row=index // cols, column=(index % cols) * (4 // cols),
+                                        columnspan=4 // cols, pady=2)
             for label in (context, budget, coverage, detail):
                 if int(label.cget("wraplength")) != width:
                     label.configure(wraplength=width)
         self.bind("<Configure>", wrap)
-        self.search.trace_add("write", self._render_rows)
-        self.filter.trace_add("write", self._render_rows)
+        watch_writes(self, self.search, self._render_rows)
+        watch_writes(self, self.filter, self._render_rows)
         self.clear()
 
     def clear(self):
@@ -214,7 +240,7 @@ class FeeReviewFrame(ttk.Frame):
         previous_id = self._selected_id()
         self.data = data
         self.context.set(f"{data.account_text}   ·   {data.basis_text}\n{data.observed_text}")
-        self.budget.set(data.budget_text + "。个人或公共额度任一达线后，开启管理时由程序复核。")
+        self.budget.set(data.budget_text + "。达到个人或公共额度时，开启全自动管理会复核并永久撤销对应 Key。")
         coverage = data.coverage_text
         if any(data.needs_fees(row) and data.candidate(row) for row in data.rows):
             coverage += " 零额度且身份已核验的行可以同时计入待补全和达线待处理。"
@@ -240,13 +266,16 @@ class FeeReviewFrame(ttk.Frame):
             if query and query not in name.casefold() and query not in key.casefold():
                 continue
             state = self.data.state(row)
-            if ((selected_filter == "已达线" and not self.data.candidate(row))
+            if ((selected_filter == "纳入管理" and not self.data.managed(row))
+                    or (selected_filter == "历史金额" and (row.get("spent") is None or not self.data.historical(row)))
+                    or (selected_filter == "已达线" and not self.data.candidate(row))
                     or (selected_filter == "费用待补全" and not self.data.needs_fees(row))
                     or (selected_filter == "跳过" and row.get("status") not in {"skipped", "unassigned"})
                     or (selected_filter == "待核实原操作" and row.get("status") not in {"recovery_pending", "present_unresolved"})):
                 continue
             self.tree.insert("", "end", iid=str(index), values=(name or "（待填写）", self.data.expense(row) + " ",
-                amount_text(row.get("amount")) + " ", amount_text(row.get("share")) + " ", state), tags=(self.data.tag(row),))
+                amount_text(row.get("amount")) + " ", amount_text(row.get("share")) + " ", state,
+                self.data.source(row)), tags=(self.data.tag(row),))
             count += 1
             if previous_id and key == previous_id:
                 self.tree.selection_set(str(index))

@@ -3,6 +3,17 @@ import tkinter as tk
 from tkinter import ttk
 
 
+def watch_writes(owner, variable, callback):
+    """Release the Tcl variable command with its view, even if the variable outlives it."""
+    command = variable.trace_add('write', callback)
+
+    def remove(event):
+        if event.widget is owner:
+            variable.trace_remove('write', command)
+
+    owner.bind('<Destroy>', remove, add=True)
+
+
 def fit_window(window, *, preferred=(1180, 820), minimum=(640, 420)):
     """Do not make a minimum size that is larger than the current screen."""
     available = (max(200, window.winfo_screenwidth() - 60),
@@ -62,7 +73,7 @@ class ScrollableContent(ttk.Frame):
         for label, padding in self._wrapping:
             if label.winfo_exists():
                 wrap = max(160, width - padding)
-                if int(label.cget('wraplength')) != wrap:
+                if int(label.cget('wraplength') or 0) != wrap:
                     label.configure(wraplength=wrap)
         content_width = width if self.fit_width else max(width, self.content.winfo_reqwidth())
         content_height = max(height, self.content.winfo_reqheight())
@@ -70,6 +81,10 @@ class ScrollableContent(ttk.Frame):
         self.canvas.configure(scrollregion=(0, 0, content_width, content_height))
 
     def _wheel(self, event):
+        # Multiple pages can share one native window or be detached. Only the
+        # scroller containing the actual event recipient owns this wheel event.
+        if not self.winfo_ismapped() or not str(event.widget).startswith(str(self) + '.'):
+            return
         if isinstance(event.widget, (ttk.Treeview, tk.Text, ttk.Combobox)):
             return
         if not event.delta:

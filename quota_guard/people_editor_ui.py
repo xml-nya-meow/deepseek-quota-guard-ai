@@ -4,6 +4,7 @@ from tkinter import ttk, messagebox
 
 from .core import GuardError, Person, clean_name, money
 from .people_editor import PeopleEditorSession
+from .window_layout import watch_writes
 
 
 def participation(person):
@@ -275,8 +276,8 @@ def open_people_editor(app, initial_amount=None):
     undo_button.grid(row=0, column=1)
     ttk.Button(footer, text='关闭', command=app._button_command('editor_cancel', close)).grid(row=0, column=2, sticky='e')
     table.bind('<<TreeviewSelect>>', select)
-    name_var.trace_add('write', changed)
-    amount_var.trace_add('write', changed)
+    watch_writes(dialog, name_var, changed)
+    watch_writes(dialog, amount_var, changed)
     for entry in (name_entry, amount_entry):
         entry.bind('<Return>', lambda _event: commit(True))
     dialog.protocol('WM_DELETE_WINDOW', close)

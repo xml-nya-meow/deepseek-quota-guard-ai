@@ -144,6 +144,21 @@ def check_upgrade_fixture(home):
                      and app.store.folder == Path(before['ledger'])
                      and app.config.period_id == before['period_id']
                      and len(app.tree.get_children()) == len(KEYS))
+            deck = app.desktop.deck
+            routes = list(deck.pages)
+            for route in routes:
+                app.desktop.go(route)
+                window.update_idletasks()
+                _require(deck.current == route)
+            app.desktop.go('fees')
+            deck.toggle_window()
+            _require(deck.frames['fees'].winfo_manager() == 'wm')
+            app.desktop.go('activity')
+            deck.toggle_window()
+            _require(deck.detached == {'fees', 'activity'})
+            app.desktop.go('gateway')
+            deck.dock('fees')
+            _require(deck.current == 'gateway' and deck.detached == {'activity'} and not app.observing)
             app.close()
             deadline = time.monotonic() + 10
             while not app.window_destroyed and time.monotonic() < deadline:
@@ -156,5 +171,6 @@ def check_upgrade_fixture(home):
                     app.folder_lock.close()
                 window.destroy()
         result_file.write_text(json.dumps(dict(passed=True, app_version=__version__, **before,
+            workspace_pages=routes, detached_and_docked=True, simultaneous_detached_pages=2,
             real_requests=0, browser_starts=browser.call_count, window_destroyed=True), ensure_ascii=False, indent=2), encoding='utf-8')
     return True

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -24,6 +25,35 @@ MARKER = 'Synthetic installer upgrade fixture v1'
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def verify_executable_icon(executable, icon):
+    """Compare every ICO frame to the primary icon that Windows loads from the PE."""
+    from win32ctypes.pywin32 import win32api
+
+    data = icon.read_bytes()
+    reserved, kind, count = struct.unpack_from('<HHH', data)
+    check((reserved, kind) == (0, 1) and count > 0, 'Invalid application icon')
+    expected = {}
+    for index in range(count):
+        width, height, _, _, _, _, length, offset = struct.unpack_from('<BBBBHHII', data, 6 + index * 16)
+        expected[(width or 256, height or 256)] = data[offset:offset + length]
+    # Map resources only. The installer can carry a multi-gigabyte ZIP overlay.
+    module = win32api.LoadLibraryEx(str(executable), 0, 0x20 | 2)
+    def resource(kind, name):
+        language = win32api.EnumResourceLanguages(module, kind, name)[0]
+        return win32api.LoadResource(module, kind, name, language)
+    try:
+        group = resource(14, win32api.EnumResourceNames(module, 14)[0])
+        check(struct.unpack_from('<HHH', group) == (0, 1, count), 'Embedded icon frame count changed')
+        actual = {}
+        for index in range(count):
+            width, height, _, _, _, _, _, frame = struct.unpack_from('<BBBBHHIH', group, 6 + index * 14)
+            actual[(width or 256, height or 256)] = resource(3, frame)
+        check(actual == expected, 'Embedded icon differs from the portable artwork')
+        return [width for width, _ in sorted(expected)]
+    finally:
+        win32api.FreeLibrary(module)
 
 
 def new_sandbox(path):
@@ -388,6 +418,17 @@ def verify_default(setup, root, result):
     owned = ui.find_app(folder / APP, home)
     try:
         result['initial_install_launched'] = owned[2]
+        resources = json.loads((folder / 'BUILD-INFO.json').read_text(encoding='utf-8')).get('desktop_resources_sha256')
+        if resources is not None:  # Older portable packages predate these resources.
+            from build import DESKTOP_FILES
+            internal = folder / '_internal'
+            installed = {name: sha(internal / name) for name in DESKTOP_FILES}
+            check(installed == resources, 'Installed artwork or gateway resources changed')
+            result['desktop_resources_sha256'] = installed
+            icon = internal / 'quota_guard/assets/whale-icon.ico'
+            result['windows_icon_sizes'] = {role: verify_executable_icon(exe, icon)
+                    for role, exe in [('application', folder / APP), ('installer', setup),
+                                      ('launcher', folder.parent.parent / 'Launch.exe')]}
         # ZIP paths are independent of Windows' legacy MAX_PATH enumeration.
         with ZipFile(setup) as archive:
             member, = [name for name in archive.namelist()
