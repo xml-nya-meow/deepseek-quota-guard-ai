@@ -18,6 +18,25 @@ class WorkspaceSceneTests(unittest.TestCase):
         self.assertEqual(station_status('gateway', {'gateway_online': True})[1:], (('端口在线', AQUA), ('未核验', MUTED)))
         self.assertEqual(station_status('settings', {'interval': 10})[2], ('10 秒', AQUA))
 
+    def test_cost_shelves_change_with_verified_counts_without_changing_canvas_height(self):
+        root = tk.Tk()
+        root.attributes("-alpha", 0)
+        self.addCleanup(release_tk_fixture, self)
+        self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
+        root.geometry("950x190")
+        scene = WorkspaceScene(root, 'fees', Mock())
+        scene.pack(fill='x')
+        scene.show(dict(managed=7, complete=0))
+        root.update()
+        empty = len(scene.find_withtag('station0'))
+        height = scene.winfo_height()
+        scene.show(dict(managed=7, complete=4))
+        self.assertGreater(len(scene.find_withtag('station0')), empty)
+        self.assertEqual(len(scene.find_withtag('topology')), 2)
+        self.assertEqual(scene.itemcget('topology','width'), '5.0')
+        self.assertEqual(scene.winfo_height(), height)
+
     def test_each_scene_renders_its_own_geometry_and_navigates_only_on_activation(self):
         root = tk.Tk()
         root.attributes('-alpha', 0)
@@ -40,6 +59,9 @@ class WorkspaceSceneTests(unittest.TestCase):
                     titles = [scene.bbox(iid) for iid in scene.find_withtag('station_title')]
                     self.assertTrue(all(box[0]>=0 and box[2]<=width for box in titles))
                     self.assertTrue(all(a[2] < b[0] for a,b in zip(titles, titles[1:])))
+                    profiles = {tag for item in scene.find_all() for tag in scene.gettags(item)
+                                if tag.startswith('mount_') and tag != 'mount_bevel'}
+                    self.assertGreaterEqual(len(profiles),2)
                     for idx, box in enumerate(scene._boxes):
                         x, y = round((box[0]+box[2])/2), round((box[1]+box[3])/2)
                         action.reset_mock()

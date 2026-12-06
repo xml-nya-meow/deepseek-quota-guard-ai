@@ -4,11 +4,13 @@ Verified build environment: Python 3.12, Pillow 12.3.0 and NumPy 2.3.5.
 From the repository root run: python tools/build_mascot_mesh.py
 
 Input: docs/art-source/feiyu-character.png (original transparent character).
-Output: quota_guard/assets/feiyu-mesh.json.gz. It contains quantized surface
-vertices, region colors, edges and point samples. The application reads the
-gzip with Python's standard library and draws the surfaces in Tk.
+Output: quota_guard/assets/feiyu-mesh.json.gz. It contains quantized vertices,
+color regions, edges, point samples and five premultiplied detail layers for
+the face, headband, two fin ornaments and bowl lip. The desktop application
+resamples those layers locally and projects the geometry in Tk.
 """
 from collections import defaultdict
+from base64 import b64encode
 import gzip
 import json
 import math
@@ -16,7 +18,7 @@ from pathlib import Path
 import random
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,7 +69,7 @@ def boundaries(edges):
                 path.append(b)
                 if b==first: break
             area=sum(a[0]*b[1]-a[1]*b[0] for a,b in zip(path,path[1:]))*.5
-            if area < 4.0: continue
+            if area < 6.0: continue
             simple=simplify(path)[:-1]
             if len(simple)>=3:
                 result.append((area,color,simple))
@@ -92,7 +94,7 @@ def region_palette(rgba):
     weights=freq.astype(float)**.66
     centres=[rgb[np.argmax(weights)]]
     dist=np.full(len(rgb),np.inf)
-    for i in range(1,59):
+    for i in range(1,37):
         dist=np.minimum(dist,((rgb-centres[-1])**2).sum(axis=1))
         centres.append(rgb[np.argmax(dist*weights**.57)])
     centres=np.asarray(centres,dtype=float)
@@ -108,13 +110,57 @@ def region_palette(rgba):
     return labels,['#%02x%02x%02x'%tuple(p) for p in centres.round().astype(int)]
 
 
+def facial_surfaces(original):
+    """Preserve subpixel eyelids, blush and the rice-bowl lip as local relief layers."""
+    zones = {
+        'face': [(.277,.555),(.307,.487),(.351,.451),(.402,.458),(.470,.489),(.526,.506),
+                 (.554,.425),(.612,.400),(.676,.421),(.711,.488),(.702,.592),(.665,.684),
+                 (.641,.737),(.564,.801),(.507,.818),(.438,.802),(.360,.766),(.316,.701)],
+        'headband': [(.133,.529),(.138,.393),(.165,.288),(.216,.211),(.302,.157),(.365,.123),
+                     (.448,.108),(.514,.121),(.593,.119),(.706,.131),(.779,.194),(.825,.277),
+                     (.856,.400),(.822,.453),(.759,.451),(.714,.329),(.638,.251),(.542,.224),
+                     (.437,.217),(.343,.260),(.271,.329),(.225,.466),(.210,.531)],
+        'left-fin': [(.048,.529),(.205,.484),(.198,.569),(.166,.641),(.106,.634),(.06,.593)],
+        'right-fin': [(.747,.445),(.827,.448),(.955,.453),(.945,.547),(.805,.596),(.772,.583)],
+        'rice': [(.223,.955),(.270,.918),(.389,.887),(.510,.882),(.648,.896),(.724,.926),
+                 (.754,.968),(.736,.998),(.647,.995),(.498,.993),(.355,.995),(.239,.998)],
+    }
+    output = []
+    width, height = original.size
+    for name, path in zones.items():
+        mask = Image.new('L', original.size, 0)
+        ImageDraw.Draw(mask).polygon([(round(x*width),round(y*height)) for x,y in path], fill=255)
+        mask = ImageChops.multiply(original.getchannel('A'),mask.filter(ImageFilter.GaussianBlur(2.6)))
+        if name=='headband':
+            r,g,b,_=np.asarray(original).astype(int).transpose((2,0,1))
+            fabric=(r>=115)&(g>=105)&(b>115)&(r>b*.76)&(g>b*.71)
+            material=Image.fromarray((fabric*255).astype('uint8')).filter(ImageFilter.MaxFilter(3))
+            mask=ImageChops.multiply(mask,material.filter(ImageFilter.GaussianBlur(.45)))
+        bounds = mask.getbbox()
+        layer = original.copy()
+        layer.putalpha(mask)
+        layer = layer.crop(bounds)
+        # Pre-filter for small displays. Alpha is premultiplied before resampling
+        # to avoid a dark halo around a white ear or the lip of the metal bowl.
+        mips = []
+        for ratio in (1,.5,.25):
+            size = tuple(max(1,round(n*ratio)) for n in layer.size)
+            mip = layer.convert('RGBa').resize(size, Image.Resampling.LANCZOS)
+            mips.append([*size,b64encode(mip.tobytes()).decode('ascii')])
+        output.append({'name':name,'bounds':[bounds[0]/width,bounds[1]/height,
+                      bounds[2]/width,bounds[3]/height],'mips':mips})
+    return output
+
+
 def bake():
-    image=Image.open(SOURCE).convert('RGBA').resize((SIZE,SIZE),Image.Resampling.LANCZOS)
+    original=Image.open(SOURCE).convert('RGBA')
+    image=original.resize((SIZE,SIZE),Image.Resampling.LANCZOS)
     rgba=np.asarray(image)
     indexed,colors=region_palette(rgba)
-    indices=np.array(Image.fromarray(indexed).filter(ImageFilter.ModeFilter(3)),dtype=int)
+    indices=np.array(Image.fromarray(indexed).filter(ImageFilter.ModeFilter(5)),dtype=int)
     indices[rgba[:,:,3]<130]=-1
-    model={'format':1,'vertices':[],'colors':colors,'surfaces':[],'wire':[],'points':[]}
+    model={'format':2,'vertices':[],'colors':colors,'surfaces':[],'wire':[],'points':[],
+           'details':facial_surfaces(original)}
     vertices={}
 
     def point(x,y):

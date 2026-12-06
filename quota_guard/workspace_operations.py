@@ -9,8 +9,38 @@ from .fee_review import amount_text
 def card(parent, caption):
     panel = ttk.Frame(parent, padding=(14, 10), style='Workspace.Card.TFrame')
     panel.pack(fill='x', pady=(0, 9))
-    ttk.Label(panel, text=caption, style='Workspace.Caption.TLabel').pack(anchor='w')
+    heading = ttk.Frame(panel, style='Workspace.Card.TFrame')
+    heading.pack(fill='x', pady=(0, 4))
+    ttk.Label(heading, text=caption, style='Workspace.Section.TLabel').pack(side='left', padx=(0, 12))
+    ttk.Separator(heading).pack(side='left', fill='x', expand=True)
     return panel
+
+
+def paired_cards(parent, first, second):
+    """Keep related tasks alongside each other when both inputs fit."""
+    row = ttk.Frame(parent)
+    row.pack(fill='x')
+    left, right = card(row, first), card(row, second)
+    left.pack_forget()
+    right.pack_forget()
+    layout = None
+
+    def arrange(event):
+        nonlocal layout
+        wide = event.width >= row.winfo_pixels('600p')
+        if wide == layout:
+            return
+        layout = wide
+        row.columnconfigure(0, weight=1, uniform='pair')
+        row.columnconfigure(1, weight=int(wide), uniform='pair' if wide else '')
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 5 if wide else 0), pady=(0, 9))
+        right.grid(row=0 if wide else 1, column=1 if wide else 0, sticky='nsew',
+                   padx=(5 if wide else 0, 0), pady=(0, 9))
+
+    row.bind('<Configure>', arrange)
+    left.grid(row=0, column=0, sticky='ew')
+    right.grid(row=1, column=0, sticky='ew')
+    return left, right
 
 
 def note(parent, *, text=None, variable=None):
@@ -46,30 +76,18 @@ class OperationViews:
         ttk.Label(monitor, textvariable=self.mode, style='Workspace.Value.TLabel').pack(anchor='w')
         self.last_read = tk.StringVar(monitor)
         note(monitor, variable=self.last_read)
-        checkpoints = ttk.Frame(monitor, style='Workspace.Card.TFrame')
-        checkpoints.pack(fill='x', pady=(8, 2))
-        self.checkpoints = []
-        for index, title in enumerate(('账户核验', '费用核对', '自动巡检')):
-            checkpoints.columnconfigure(index, weight=1, uniform='checkpoint')
-            cell = ttk.Frame(checkpoints, style='Workspace.Card.TFrame')
-            cell.grid(row=0, column=index, sticky='ew', padx=(0, 6))
-            ttk.Label(cell, text=title, style='Workspace.Caption.TLabel').pack(anchor='w')
-            indicator = ttk.Label(cell, style='Workspace.State.TLabel', padding=(6, 2))
-            indicator.pack(anchor='w', pady=(2, 0))
-            self.checkpoints.append(indicator)
         buttons = toolbar(monitor)
         self.start = ttk.Button(buttons, text='启动全自动管理', style='Workspace.Primary.TButton',
                                 command=lambda: app.buttons['start'].invoke())
         self.start.pack(side='left', padx=(0, 6))
         self.stop = ttk.Button(buttons, text='停止管理', command=lambda: app.buttons['stop'].invoke())
         self.stop.pack(side='left')
-        access = card(pane, '账户与用量')
+        access, interval = paired_cards(pane, '账户与用量', '巡检间隔')
         note(access, variable=app.collection_summary_var)
         bar = toolbar(access)
         login = '连接示例控制台' if app.is_demo else '登录 / 重新登录'
         self.home.button(bar, 'login', login, app.login).pack(side='left', padx=(0, 6))
         self.home.button(bar, 'collect', '读取费用', app.collect).pack(side='left')
-        interval = card(pane, '巡检间隔')
         app.poll_interval_var = tk.StringVar(interval, str(app.poll_interval_seconds))
         app.poll_feedback_var = tk.StringVar(interval, app.poll_preference_notice or '每轮完成后等待，可设为 1～3600 秒。')
         bar = toolbar(interval)
@@ -144,10 +162,9 @@ class OperationViews:
         self.home.button(templates, 'table_defaults', '保存新表默认', app.apply_table_defaults).pack(anchor='w', pady=(6, 0))
         app.defaults_feedback_var = tk.StringVar(templates, app.table_defaults_notice or '用于新建表格，已有人员沿用原额度。')
         note(templates, variable=app.defaults_feedback_var)
-        view = card(pane, '窗口外观')
+        view, export = paired_cards(pane, '窗口外观', '官方账单文件')
         app.theme_button = ttk.Button(view, command=app.cycle_theme)
         app.theme_button.pack(anchor='w', pady=(6, 0))
-        export = card(pane, '官方账单文件')
         self.home.button(export, 'import', '检查官方导出', app.import_billing).pack(anchor='w', pady=(6, 0))
 
     def refresh(self):
@@ -160,13 +177,6 @@ class OperationViews:
             mode = '已停止' if app.action_states.get('start') == '已停止' else '未开启'
         self.mode.set(mode)
         self.last_read.set('最近成功读取　' + (str(app.last_fee_read_at) if app.last_fee_read_at else '尚无记录'))
-        review = app.fee_review.data
-        stages = [(bool(app.session_ready), '已核验', '待登录'),
-                  (bool(review and review.fees_current), '已核对', '待读取'),
-                  (app.automatic, '运行中', '待开启' if not app.observing else '只读复查')]
-        for indicator, (complete, done, pending) in zip(self.checkpoints, stages):
-            indicator.configure(text=done if complete else pending,
-                                style='Workspace.Active.TLabel' if complete else 'Workspace.State.TLabel')
         for mirror, name in ((self.start, 'start'), (self.stop, 'stop')):
             original = app.buttons[name]
             mirror.configure(text=original.cget('text'), state=original.cget('state'))

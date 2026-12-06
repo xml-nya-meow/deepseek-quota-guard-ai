@@ -80,13 +80,38 @@ class QuotaChartTests(unittest.TestCase):
         row["share"] = Decimal("1000000000000")
         row["spent"] = Decimal("999999999998.999999999999999999")
         below = usage_points(review([row]))[0]
-        self.assertEqual(below.label, "99.9%")
+        self.assertEqual(below.label, "99.99%")
         row.update(spent=Decimal("999999999999.000000000000000001"), status="triggered")
         self.assertEqual(usage_points(review([row]))[0].label, ">100%")
         partial = usage_points(review([ledger_row(3, spent=12, status="triggered", complete=False)]))[0]
         self.assertEqual((partial.label, partial.status), ("≥120%", "费用下界"))
         tiny = usage_points(review([ledger_row(3, spent="0.0000000001", complete=False)]))[0]
         self.assertEqual(tiny.label, ">0%")
+
+    def test_tiny_crossing_uses_real_endpoint_on_three_dimensional_threshold(self):
+        root = tk.Tk()
+        root.attributes("-alpha", 0)
+        self.addCleanup(release_tk_fixture, self)
+        self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
+        chart = QuotaUsageChart(root, on_select=lambda *_: None, on_all=lambda: None)
+        chart.pack(fill="x")
+        root.geometry("780x310")
+        data = review([ledger_row(1, spent="10.0000001", status="triggered"), ledger_row(2, spent=None)])
+        chart.show(data)
+        root.update()
+        c = chart.canvas
+        x100 = c.coords("threshold")[0]
+        self.assertTrue(c.find_withtag("threshold_plane"))
+        self.assertTrue(c.find_withtag("beam_side"))
+        self.assertEqual(len(c.find_withtag("channel")), 8)
+        self.assertTrue(c.find_withtag("excess"))
+        self.assertTrue(c.find_withtag("crossing_flag"))
+        # Fixed-size alert glyphs must not stretch a 0.000001% excess into fake spend.
+        marker_x = c.coords("crossing_flag")[0]
+        self.assertGreater(marker_x, x100)
+        self.assertLess(marker_x - x100, .01)
+        self.assertEqual(len(c.find_withtag("value_point")), 1)
 
     def test_canvas_points_chosen_id_empty_state_and_navigation(self):
         root = tk.Tk()

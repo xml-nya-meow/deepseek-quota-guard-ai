@@ -1,13 +1,17 @@
 """Interactive relief sculpture of Feiyu, drawn from vertices with native Tk."""
+from base64 import b64decode
+from binascii import crc32
 from functools import lru_cache
 from hashlib import blake2s
-from math import cos, hypot, pi, sin
+from math import cos, exp, hypot, pi, sin
 from pathlib import Path
 import gzip
 import json
+import struct
 from time import monotonic
 import tkinter as tk
 from tkinter import font as tkfont
+from zlib import compress
 
 
 BG = '#071523'
@@ -20,10 +24,50 @@ SOURCE = Path(__file__).resolve().parent/'assets/feiyu-mesh.json.gz'
 def load_mesh():
     with gzip.open(SOURCE, 'rt', encoding='utf-8') as stream:
         model=json.load(stream)
-    if model['format'] != 1:
+    if model['format'] != 2:
         raise ValueError('不支持的角色网格版本')
     model['vertices']=[((x-512)/1024,(y-565)/1024,(z-128)/1024) for x,y,z in model['vertices']]
+    for region in model['details']:
+        region['mips'] = [(width,height,b64decode(data)) for width,height,data in region['mips']]
     return model
+
+
+@lru_cache(maxsize=40)
+def _detail_png(name, width, height):
+    """Sample the separately modelled local surface, retaining edge transparency."""
+    layer = next(part for part in load_mesh()['details'] if part['name']==name)
+    levels = layer['mips']
+    sw,sh,pixels = min((level for level in levels if level[0]>=width and level[1]>=height),
+                        key=lambda level:level[0], default=levels[0])
+    def steps(src, dest):
+        result=[]
+        for i in range(dest):
+            p=max(0,min(src-1,(i+.5)*src/dest-.5))
+            base=int(p)
+            result.append((base,min(src-1,base+1),round(256*(p-base))))
+        return result
+    cols,rows=steps(sw,width),steps(sh,height)
+    data=bytearray()
+    for y0,y1,fy in rows:
+        data.append(0)
+        for x0,x1,fx in cols:
+            a=(y0*sw+x0)*4; b=(y0*sw+x1)*4
+            c=(y1*sw+x0)*4; d=(y1*sw+x1)*4
+            if pixels[a+3]==pixels[b+3]==pixels[c+3]==pixels[d+3]==0:
+                data.extend(b'\0\0\0\0')
+                continue
+            w0=(256-fx)*(256-fy); w1=fx*(256-fy); w2=(256-fx)*fy; w3=fx*fy
+            rgba=[(pixels[a+k]*w0+pixels[b+k]*w1+pixels[c+k]*w2+pixels[d+k]*w3+32768)>>16
+                  for k in range(4)]
+            alpha=rgba[3]
+            if 0<alpha<255:
+                for k in range(3):
+                    rgba[k]=min(255,(rgba[k]*255+alpha//2)//alpha)
+            data.extend(rgba)
+    def chunk(kind, payload):
+        return struct.pack('!I',len(payload))+kind+payload+struct.pack('!I',crc32(kind+payload)&0xffffffff)
+    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!2I5B',width,height,8,6,0,0,0))+
+            chunk(b'IDAT',compress(data,2))+chunk(b'IEND',b''))
 
 
 def mix(a,b,t):
@@ -34,6 +78,8 @@ class MascotMesh(tk.Canvas):
     """The selected stable identity is reported to the UI; this view only navigates."""
     INITIAL_YAW = -.035
     INITIAL_PITCH = .012
+    PULSE_SECONDS = 3.2
+    POSE_INTERVAL = 1 / 12
 
     def __init__(self,parent,*,on_select=None,animated=True,height=300):
         super().__init__(parent,width=1,height=height,bg=BG,borderwidth=0,highlightthickness=0,takefocus=True)
@@ -47,10 +93,19 @@ class MascotMesh(tk.Canvas):
         self._scheduler=self._root()
         self._members_dirty=False
         self._hits=[]
-        self._wave=0
         self._time0=monotonic()
+        self._active_until=0.0
+        self._last_pose_paint=0.0
         self._items=[]
-        self.bind('<Map>',self._schedule)
+        self._detail_items={}
+        self._detail_photos={}
+        # Tk's transparent PNG painting can replay every intersecting polygon.
+        # A small independent surface animates without invalidating the portrait.
+        self._pulse=tk.Canvas(self,width=54,height=10,bg=BG,borderwidth=0,highlightthickness=0,
+                              takefocus=False)
+        self._pulse.place(relx=0,rely=1,x=6,y=-5,anchor='sw')
+        self._pulse_path=self._pulse.create_line(0,5,54,5,fill='#55c9cf',width=1)
+        self.bind('<Map>',self._opened)
         self.bind('<Configure>',self._schedule)
         self.bind('<Unmap>',self._stop)
         self.bind('<Destroy>',self._stop)
@@ -89,20 +144,25 @@ class MascotMesh(tk.Canvas):
         if bool(enabled)==self.animated:
             return
         self.animated=bool(enabled)
+        self._active_until=monotonic()+self.PULSE_SECONDS if enabled else 0.0
         self.event_generate('<<MascotMotionChanged>>')
         self._schedule()
 
     def reset_view(self):
         self.yaw,self.pitch=self.INITIAL_YAW,self.INITIAL_PITCH
+        self._wake_motion()
         self._schedule()
 
     def _rotate(self,dx,dy):
         self.yaw=max(-.245,min(.245,self.yaw+dx))
         self.pitch=max(-.15,min(.15,self.pitch+dy))
-        self._schedule()
+        self._wake_motion()
+        self._schedule(coalesce=True)
 
     def _press(self,e):
         self.focus_set()
+        self._wake_motion()
+        self._schedule(coalesce=True)
         self._drag=(e.x,e.y,e.x,e.y,False)
 
     def _move(self,e):
@@ -126,11 +186,23 @@ class MascotMesh(tk.Canvas):
         if self._timer is not None:
             self._scheduler.after_cancel(self._timer)
             self._timer=None
+        if _event is not None and _event.type==tk.EventType.Destroy and _event.widget is self:
+            self._detail_photos.clear()
 
-    def _schedule(self,_event=None):
+    def _wake_motion(self):
+        if self.animated:
+            self._active_until=monotonic()+self.PULSE_SECONDS
+
+    def _opened(self,_event):
+        self._wake_motion()
+        self._schedule()
+
+    def _schedule(self,_event=None,*,coalesce=False):
         self._stop()
         if self.winfo_viewable():
-            self._timer=self._scheduler.after_idle(self._frame)
+            delay=max(0,round(1000*(self._last_pose_paint+self.POSE_INTERVAL-monotonic()))) if coalesce else 0
+            self._timer=(self._scheduler.after(delay,self._frame) if delay
+                         else self._scheduler.after_idle(self._frame))
 
     def _frame(self):
         self._timer=None
@@ -142,21 +214,23 @@ class MascotMesh(tk.Canvas):
             if camera[:2]!=(self._view or ())[:2]:
                 self._field(w,h)
             self._view=camera
-            self._wave=0
             self._figure(w,h)
+            self._last_pose_paint=monotonic()
             self._update_members()
+            self._lights(w,h,0.)
         elif self._members_dirty:
             self._update_members()
-        if self.animated:
-            phase=monotonic()-self._time0
-            wave=round(1.28*sin(phase*.96))
-            if wave!=self._wave:
-                self.move('figure',0,wave-self._wave)
-                self._wave=wave
-            self._lights(w,h,phase)
-            self._timer=self._scheduler.after(135,self._frame)
+        now=monotonic()
+        if self.animated and now<self._active_until:
+            phase=now-self._time0
+            points=[]
+            for x in range(0,55,3):
+                points.extend((x,5+3.5*sin(x*.19-phase*1.55)*sin(pi*x/54)**2))
+            self._pulse.coords(self._pulse_path,*points)
+            delay=min(190,max(1,round(1000*(self._active_until-now))))
+            self._timer=self._scheduler.after(delay,self._frame)
         else:
-            self._lights(w,h,0.)
+            self._pulse.coords(self._pulse_path,0,5,54,5)
 
     def _field(self,w,h):
         self.delete('field')
@@ -230,6 +304,31 @@ class MascotMesh(tk.Canvas):
                 self._items.append(self.create_oval(*coords,fill=c,outline='',tags='figure'))
             else: self.coords(self._items[index],*coords)
             index+=1
+        for layer in self.mesh['details']:
+            left,top,right,bottom=layer['bounds']
+            midx,midy=(left+right)*.5,(top+bottom)*.5
+            def bump(x,y,rx,ry):
+                return exp(-((midx-x)/rx)**2-((midy-y)/ry)**2)
+            depth=(.028+.19*bump(.5,.55,.38,.38)+.058*bump(.5,.65,.071,.063)
+                   +.13*bump(.5,.99,.26,.13)+.045*bump(.24,.86,.14,.12)
+                   +.045*bump(.76,.86,.14,.12)-.125)
+            u=midx-.5; v=midy-565/1024
+            rz=depth*cyaw-u*sy
+            factor=2.6/(2.6-rz*.35)
+            px=cx+scale*(u*cyaw+depth*sy)*factor
+            py=cy+scale*(v*cp-rz*sp)*factor
+            width=max(1,round((right-left)*scale*cyaw*factor))
+            height=max(1,round((bottom-top)*scale*cp*factor))
+            name=layer['name']
+            previous=self._detail_photos.get(name)
+            if previous is None or previous[:2]!=(width,height):
+                photo=tk.PhotoImage(master=self,data=_detail_png(name,width,height),format='png')
+                self._detail_photos[name]=(width,height,photo)
+                if name not in self._detail_items:
+                    self._detail_items[name]=self.create_image(px,py,image=photo,tags=('figure','feature'))
+                else:
+                    self.itemconfigure(self._detail_items[name],image=photo)
+            self.coords(self._detail_items[name],px,py)
 
     def _lights(self,w,h,phase):
         self.delete('light')

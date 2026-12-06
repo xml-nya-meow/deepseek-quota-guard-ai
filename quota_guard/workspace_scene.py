@@ -1,4 +1,5 @@
 """Clickable isometric views of the seven workspaces, rendered from local UI facts."""
+from functools import lru_cache
 from math import cos, pi, sin
 import tkinter as tk
 from tkinter import font as tkfont
@@ -39,6 +40,28 @@ ROUTES = {
 
 BG, FLOOR, LINE, GHOST = '#091723', '#102739', '#224153', '#52728a'
 WHITE, MUTED, AQUA, PURPLE, CORAL = '#edf9ff', '#a0b9c9', '#75e8d9', '#b7a6ff', '#ffab99'
+
+# The scene material identifies the workspace. Status colors still come exclusively
+# from station_status, including when a count or connection has not been checked.
+SCENES = {
+    'people':   ('#37646d', '#655184', ('island', 'rings', 'rings')),
+    'fees':     ('#365e70', '#756080', ('shelf', 'shelf', 'sill')),
+    'manage':   ('#355e68', '#545686', ('sill', 'rings', 'island')),
+    'recovery': ('#545481', '#4e6577', ('shelf', 'rings', 'sill')),
+    'gateway':  ('#56547b', '#386879', ('sill', 'hub', 'shelf')),
+    'activity': ('#466a77', '#665478', ('sill', 'shelf', 'island')),
+    'settings': ('#425e73', '#625b83', ('hub', 'sill', 'rings')),
+}
+
+
+@lru_cache(maxsize=256)
+def _mix(left, right, weight):
+    return '#' + ''.join(f'{round(int(left[i:i+2],16)*(1-weight)+int(right[i:i+2],16)*weight):02x}'
+                         for i in (1,3,5))
+
+# Only these physical stacks encode quantities. Other objects are navigation symbols.
+LAYERS = {'fees': ('complete', None, None), 'activity': ('events', 'fee_events', None),
+          'recovery': (None, None, 'events'), 'people': ('managed', None, None)}
 
 
 def station_status(route, facts):
@@ -83,9 +106,11 @@ def station_status(route, facts):
 
 class _Model:
     """Project station geometry onto a common isometric ground plane."""
-    def __init__(self, canvas, x, y, scale, accent, tag):
+    def __init__(self, canvas, x, y, scale, accent, tag, count=None, material=FLOOR):
         self.canvas, self.x, self.y, self.s = canvas, x, y, scale
         self.ink, self.tag = accent, tag
+        self.count = count
+        self.material = material
 
     def project(self, xyz):
         x, y, z = xyz
@@ -112,15 +137,63 @@ class _Model:
 
     def box(self, x, y, z, dx, dy, dz):
         a,b,c,d = (x,y,z+dz),(x+dx,y,z+dz),(x+dx,y+dy,z+dz),(x,y+dy,z+dz)
-        self.path([b,(b[0],b[1],z),(c[0],c[1],z),c], LINE, fill='#142c40')
-        self.path([d,(d[0],d[1],z),(c[0],c[1],z),c], GHOST, fill='#102435')
-        self.path([a,b,c,d], self.ink, fill='#234050')
+        self.path([b,(b[0],b[1],z),(c[0],c[1],z),c], '#43647d', fill='#233d54')
+        self.path([d,(d[0],d[1],z),(c[0],c[1],z),c], _mix(self.material, MUTED,.40),
+                  fill=_mix('#152d41', self.material,.28))
+        self.path([a,b,c,d], self.ink, fill=_mix(self.material, self.ink,.14))
+
+    def mount(self, profile, hover):
+        """A station's screen-space footprint. Two bevels follow its actual front edge."""
+        size, x, y = self.s, self.x, self.y
+        if profile in ('rings','island'):
+            # The ellipse starts at the left rim and visits the visible front first.
+            half = 9
+            width,depth = (1.20,.36) if profile=='rings' else (1.25,.33)
+            front = [(-width*cos(i*pi/half), depth*sin(i*pi/half)) for i in range(half+1)]
+            back = [(width*cos(i*pi/half), -depth*sin(i*pi/half)) for i in range(1,half)]
+        elif profile=='shelf':
+            front = [(-1.29,.02),(-1.18,.09),(.15,.38),(1.20,.02)]
+            back = [(1.30,-.07),(-.10,-.36)]
+        elif profile=='sill':
+            front = [(-1.30,-.06),(-.97,.15),(-.35,.34),(.81,.13),(1.20,-.08)]
+            back = [(.54,-.32),(-.71,-.22)]
+        else:
+            front = [(-1.21,-.02),(-.92,.18),(-.15,.35),(.78,.24),(1.21,-.02)]
+            back = [(.90,-.22),(.07,-.35),(-.86,-.21)]
+
+        def outline(points, *, drop=0, inset=1):
+            return [(x+px*size*inset, y+(py*inset+drop)*size) for px,py in points]
+
+        shape = front+back
+        thickness = .09 if profile in ('rings','sill') else .135
+        material = self.material
+        c = self.canvas
+        c.create_polygon(outline(shape,drop=thickness+.05), fill='#091624', outline='', tags=self.tag)
+        middle = len(front)//2
+        for section, shade in ((front[:middle+1],.73),(front[middle:],.46)):
+            face=outline(section)+outline(section[::-1],drop=thickness)
+            c.create_polygon(face, fill=_mix('#142536',material,shade), outline='', tags=(self.tag,'mount_bevel'))
+        c.create_polygon(outline(shape),fill=_mix('#132839',material,.65),
+                         outline=self.ink if hover else _mix(material,'#adbdca',.42),
+                         tags=(self.tag,'mount_'+profile))
+        if profile in ('rings','hub','island'):
+            c.create_line(outline(shape+[shape[0]],inset=.77),fill=_mix(material,'#9abcca',.24),tags=self.tag)
+        else:
+            c.create_line(outline(front,inset=.84),fill=_mix(material,'#a6c0ce',.34),tags=self.tag)
+        c.create_line(outline(front[:middle+1],drop=thickness*.65),fill=_mix(material,'#acb9c8',.26),tags=self.tag)
 
     def ledger(self):
-        for z in (0,.19,.38):
-            self.box(-.57,-.38,z,1.14,.76,.105)
-        for y in (-.20,.02,.20):
-            self.path([(-.31,y,.51),(.25,y,.51)], self.ink)
+        # An empty shelf must not acquire imaginary billing records.
+        layers = 1 if self.count is None else min(self.count, 5)
+        self.box(-.72,-.41,-.06,1.44,.88,.08)
+        for index in range(layers):
+            z = .05+index*.115
+            self.box(-.66,-.38,z,1.30,.78,.095)
+        if layers:
+            z=.05+(layers-1)*.115+.105
+            for y in (-.19, .0, .19):
+                self.path([(-.41,y,z),(.28,y,z)],self.ink,width=2)
+            self.path([(-.46,-.31,z),(-.46,.32,z)],PURPLE)
 
     def archive(self):
         for z in (.02,.34):
@@ -135,11 +208,13 @@ class _Model:
         self.dot((.53,.40,.36),color=self.ink)
 
     def threshold(self):
-        self.box(-.57,-.32,0,1.16,.64,.08)
-        self.path([(-.03,-.44,.06),(-.03,-.44,.88),(-.03,.44,.88),(-.03,.44,.06)],
-                  self.ink, fill='#243448')
-        self.path([(-.55,0,.16),(.40,0,.60)], self.ink, width=2)
-        self.dot((.40,0,.60),3)
+        self.box(-.66,-.38,0,1.35,.75,.12)
+        self.path([(-.03,-.48,.10),(-.03,-.48,.90),(-.03,.48,.90),(-.03,.48,.10)],
+                  self.ink, fill='#314356')
+        for z in (.31,.55,.78):
+            self.path([(-.03,-.48,z),(-.03,.48,z)],GHOST,dash=(2,3))
+        self.path([(-.60,.04,.20),(.48,.04,.62)], self.ink, width=3)
+        self.dot((.48,.04,.62),4)
 
     def server(self):
         for z in (0,.25,.50):
@@ -148,12 +223,14 @@ class _Model:
                 self.dot((x,.325,z+.105),1.3)
 
     def hub(self):
-        self.ring(0,0,.02,.68,color=GHOST,n=6)
-        self.ring(0,0,.33,.68,n=6,fill='#1d374b')
+        self.ring(0,0,.02,.79,color=GHOST,n=6)
+        self.ring(0,0,.25,.79,n=6,fill='#35546c')
+        self.ring(0,0,.33,.66,n=6,fill='#19374e')
         for a in range(6):
-            x,y=.68*cos(a*pi/3),.68*sin(a*pi/3)
+            x,y=.66*cos(a*pi/3),.66*sin(a*pi/3)
             self.path([(x,y,.02),(x,y,.33)],GHOST)
             self.path([(x,y,.33),(0,0,.80)],self.ink)
+        self.ring(0,0,.53,.37,n=6)
         self.dot((0,0,.80),3)
 
     def terminal(self):
@@ -164,16 +241,32 @@ class _Model:
         self.path([(-.10,-.15,.43),(.12,-.15,.43)],AQUA)
 
     def roster(self):
-        for x,y,s in ((-.43,-.20,.78),(.39,-.20,.78),(0,.32,1)):
-            self.ring(x,y,.03,.24*s,color=GHOST)
-            self.path([(x-.16*s,y,.08),(x-.10*s,y,.39*s),(x+.10*s,y,.39*s),(x+.16*s,y,.08)],self.ink)
-            self.dot((x,y,.59*s),max(2,round(self.s*.105*s)))
+        cluster = [(-.40,-.23,.70), (.38,-.20,.70), (0,.25,.98)]
+        visible = len(cluster) if self.count is None else min(self.count, len(cluster))
+        for x,y,size in cluster[len(cluster)-visible:]:
+            self.box(x-.21*size,y-.14*size,.02,.42*size,.28*size,.33*size)
+            mid = .57*size
+            a,b,c,d = (x,y,mid+.18*size),(x+.17*size,y,mid),(x,y,mid-.17*size),(x,y+.17*size,mid)
+            self.path([a,b,c,d],self.ink,fill='#426278')
+            self.path([a,d,c,(x-.16*size,y,mid)],self.ink,fill='#253d52')
+            self.dot(a,2)
+        if not visible:
+            self.ring(0,0,.02,.40,color=GHOST)
 
     def link(self, broken=False):
-        for offset, z in ((-.28,.23),(.28,.45)):
-            points=[(offset+.33*cos(a*pi/6),.1,.30*sin(a*pi/6)+z) for a in range(13)]
-            self.path(points[2:-1] if broken else points,self.ink,width=2)
-        self.dot((-.64,.1,.24),1.7); self.dot((.62,.1,.46),1.7)
+        gap=.48 if broken else .22
+        for side in (-1,1):
+            points=[]
+            for a in range(29):
+                theta = a*pi/14
+                t = .43*cos(theta)
+                x,y = (side*gap+t,.16*t) if side < 0 else (side*gap+.45*t,-.62*t)
+                points.append((x,y,.45+.34*sin(theta)))
+            if broken:
+                points=points[3:25]
+            self.path([(x,y+.055,z-.035) for x,y,z in points],'#36536e',width=6)
+            self.path(points,self.ink,width=3)
+            self.path(points[4:10],'#d4e8f4',width=1)
 
     def shield(self):
         edge=[(-.52,0,.71),(0,0,.96),(.52,0,.71),(.40,0,.29),(0,0,.03),(-.40,0,.29)]
@@ -185,11 +278,14 @@ class _Model:
             self.path([(-.14,.01,.50),(.14,.01,.50)],GHOST)
 
     def scan(self):
-        self.ring(0,0,.02,.67,color=GHOST)
-        self.ring(0,0,.24,.48,color=self.ink)
-        self.ring(0,0,.44,.28,color=GHOST)
-        self.path([(0,0,.04),(0,0,.82)],self.ink)
-        self.dot((0,0,.82),3)
+        self.ring(0,0,.02,.70,color=GHOST,fill='#23394c')
+        for x,y in ((-.45,-.16),(.34,-.36),(.23,.45)):
+            self.path([(x,y,.03),(x*.76,y*.76,.61)],GHOST)
+        self.ring(0,0,.28,.59,color=self.ink)
+        self.ring(0,0,.57,.46,color=self.ink)
+        self.ring(0,0,.62,.41,color=GHOST)
+        self.path([(0,0,.04),(0,0,.85)],self.ink,width=2)
+        self.dot((0,0,.85),4)
 
     def orbit(self):
         self.ring(0,0,.21,.64,color=self.ink)
@@ -220,16 +316,18 @@ class WorkspaceScene(tk.Canvas):
     def __init__(self, parent, route, on_action):
         if route not in ROUTES:
             raise ValueError(f"Unknown workspace: {route}")
-        super().__init__(parent, width=1, height='81p', bg=BG, borderwidth=0,
+        super().__init__(parent, width=1, height='89p', bg=BG, borderwidth=0,
                          highlightthickness=1, highlightbackground=LINE, highlightcolor=PURPLE,
                          takefocus=True)
         self.route = route
         self._action = on_action
         self._status = station_status(route, {})
+        self._counts = (None, None, None)
         self._hover = self._focus = None
         self._boxes = []
         self._title = tkfont.Font(self, family='Microsoft YaHei UI', size=10, weight='bold')
-        self._number = tkfont.Font(self, family='Microsoft YaHei UI', size=9)
+        self._number = tkfont.Font(self, family='Microsoft YaHei UI', size=13, weight='bold')
+        self._compact_value = tkfont.Font(self, family='Microsoft YaHei UI', size=10, weight='bold')
         self.bind('<Configure>', self._draw)
         self.bind('<Motion>', self._motion)
         self.bind('<Leave>', self._leave)
@@ -245,8 +343,11 @@ class WorkspaceScene(tk.Canvas):
 
     def show(self, facts):
         status = station_status(self.route, facts)
-        if status != self._status:
+        counts = tuple(facts.get(key) if key and type(facts.get(key)) is int and facts[key] >= 0 else None
+                       for key in LAYERS.get(self.route, (None, None, None)))
+        if (status, counts) != (self._status, self._counts):
             self._status = status
+            self._counts = counts
             self._draw()
 
     def _hit(self, event):
@@ -297,23 +398,31 @@ class WorkspaceScene(tk.Canvas):
         self._boxes = []
         if w <= 5 or h <= 5:
             return
-        mid = h*.51
-        self.create_rectangle(0,mid,w,h,fill='#0d1e2e',outline='')
-        self.create_line(0,mid,w,mid,fill='#182f42')
-        for dx in range(-int(h), w+int(h), max(20,round(h*.45))):
-            self.create_line(dx,mid,dx+h*.55,h,fill='#162d3e')
-        for frac in (.62,.79,.99):
-            self.create_line(0,h*frac,w,h*frac,fill='#152d40')
-        s = min(h*.295,w*.085)
+        material_a, material_b, mounts = SCENES[self.route]
+        mid = h*.33
+        # Sky, back wall and near floor are lit by the same two station materials.
+        # Broad diagonal faces survive at small sizes without a decorative bitmap.
+        self.create_rectangle(0,0,w,h,fill=_mix(BG,material_a,.12),outline='')
+        self.create_polygon(0,0,w*.44,0,w*.27,mid,0,h*.49,fill=_mix(BG,material_a,.19),outline='')
+        self.create_polygon(w*.7,0,w,0,w,mid,w*.46,mid,fill=_mix(BG,material_b,.13),outline='')
+        self.create_rectangle(0,mid,w,h,fill=_mix(FLOOR,material_a,.21),outline='')
+        self.create_polygon(w*.5,mid,w,mid,w,h,w*.28,h,fill=_mix(FLOOR,material_b,.24),outline='')
+        for dx in range(-int(h), w+int(h), max(24,round(h*.48))):
+            self.create_line(dx,mid,dx+h*.67,h,fill=_mix(FLOOR,material_a,.42))
+        for frac in (.33,.45,.65,.91):
+            self.create_line(0,h*frac,w,h*frac,fill=_mix(FLOOR,material_b,.37))
         titles = ROUTES[self.route]
-        wide = w >= self.winfo_pixels('450p')
+        wide = w >= self.winfo_pixels('525p')
+        s = min(h*(.52 if wide else .40),w*.075)
+        sizes = (s*1.07, s*.94, s) if self.route in ('fees','people','activity','settings') else (s*.94,s*1.10,s*.95)
+        value_font = self._number if wide else self._compact_value
         stations = []
         for i,(title,_action,_model,x,depth) in enumerate(titles):
-            base_y = h*((.61 if wide else .465) + depth*.18)
+            base_y = h*((.68 if wide else .46) + depth*.21)
             model_x = w*x
             if wide:
-                label_width = max(self._title.measure(title),self._number.measure(self._status[i][0]))
-                model_x = min(model_x-s*.95, w-label_width-8-s*1.86)
+                label_width = max(self._title.measure(title),value_font.measure(self._status[i][0]))
+                model_x = min(model_x-s*.68, w-label_width-12-sizes[i]*1.47)
             stations.append((model_x,base_y))
 
         # All connectors are topology, not a live traffic/transfer indicator.
@@ -321,45 +430,59 @@ class WorkspaceScene(tk.Canvas):
         for index,(src,dest) in enumerate(edges):
             x1,y1 = stations[src]
             x2,y2 = stations[dest]
-            lane = max(y1,y2) + s*(.20 + index*.20)
-            if self.route in ('people','fees') and index:
-                lane = max(y for _,y in stations) + s*.43
-            route = [x1,y1,x1+s*.57,lane,x2-s*.68,lane,x2,y2]
-            shadow = [value if pos%2==0 else value+3 for pos,value in enumerate(route)]
-            self.create_line(shadow,fill='#091521',width=3)
-            self.create_line(route,fill='#4b6584' if index else '#426579',width=1,
-                             dash=(3,3) if self.route=='recovery' and index else None,tags='topology')
+            reach = x2-x1
+            branch = self.route in ('people', 'fees') and index
+            lane = h*(.86 if wide else .51) if branch else (y1+y2)*.5 - s*(.20 if index else .34)
+            bend = lane - s*(.24 if index else -.21)
+            route = [(x1,y1),(x1+reach*.17,lane),(x1+reach*.46,lane),
+                     (x1+reach*.54,bend),(x2-reach*.16,bend),(x2,y2)]
+            shadow = [(x+3,y+7) for x,y in route]
+            self.create_line(shadow,fill='#071521',width=7)
+            self.create_line(route,fill='#0c1c2c',width=9)
+            self.create_line(route,fill='#665986' if index else '#336678',width=5,tags='topology')
+            self.create_line([(x,y-2) for x,y in route],fill='#ae9dd5' if index else '#88bec5',width=1)
+            # Elevation supports and socket joints make the branch crossing legible.
+            for x,y in (route[2],route[3]):
+                self.create_line(x,y+3,x+2,y+8,fill='#527389',width=2)
+                self.create_oval(x-2,y-2,x+2,y+2,fill=PURPLE if index else '#97c7cf',outline='')
             if self.route in ('manage','gateway','activity'):
-                x = (x1+x2)*.5
-                self.create_line(x-3,lane-3,x+1,lane,x-3,lane+3,fill='#698498')
+                x,y = route[1]
+                for shift in (7,14):
+                    self.create_line(x+shift-2,y-5,x+shift+2,y-2,x+shift-2,y+1,fill='#a1c1cd',width=2)
         has_focus = str(self.tk.call('focus')) == str(self)
         for i,((title,_,shape,_,_), (x,y), (value,color)) in enumerate(zip(titles,stations,self._status)):
             # Resting nodes remain visible in the empty state; only verified facts
             # receive the bright data accent.
             tag = 'station'+str(i)
-            model = _Model(self,x,y,s,color,tag)
+            size = sizes[i]
+            material = _mix(material_a,material_b, (0,.47,1)[i])
+            model = _Model(self,x,y,size,color,tag,self._counts[i],material)
             hover = i == self._hover or has_focus and i == self._focus
-            pad = .84
-            plane=[(-pad,-pad,-.1),(pad,-pad,-.1),(pad,pad,-.1),(-pad,pad,-.1)]
-            model.path([(a,b,z-.13) for a,b,z in plane], '#102232',fill='#08141e')
-            model.path(plane,color if hover else '#314b60',fill='#132a3b')
+            model.mount(mounts[i],hover)
             if shape == 'split':
                 model.link(broken=True)
             else:
                 getattr(model,shape)()
-            model.dot((pad,pad,-.11),2, color if hover else '#668297')
             if wide:
-                tx,ty,anchor = x+s*1.86,y-s*.72,'w'
-                label_width=max(self._title.measure(title),self._number.measure(value)+10)
-                box=(x-s*1.8, y-s*1.08, tx+label_width+7, y+s*.67)
+                title_h=self._title.metrics('linespace')
+                tx,ty,anchor = x+size*1.47, max(title_h*.70+2, min(h*.25, y-size*.94-8)),'w'
+                label_width=max(self._title.measure(title),value_font.measure(value))
+                label_end=min(w-3,tx+label_width+6)
+                # Open-ended callout anchored to the object. Labels stay above the bus,
+                # instead of floating on an opaque rectangular tile.
+                ly=ty-title_h*.56
+                ax,ay=x+size*.75, y-size*.34
+                self.create_line(ax,ay,tx-13,ly+4,tx-7,ly+4,fill=_mix(material,color,.58),tags=tag)
+                self.create_oval(ax-1.5,ay-1.5,ax+1.5,ay+1.5,fill=color,outline='',tags=tag)
+                box=(max(2,x-size*1.47), max(2,y-size*1.08), label_end, min(h-2,y+size*.70))
             else:
-                tx,ty,anchor = x,h*.67,'center'
-                half_width=min(w*.155,max(s*1.79,self._title.measure(title)/2+6,self._number.measure(value)/2+6))
-                box=(x-half_width,y-s*1.25,x+half_width,h-2)
+                tx,ty,anchor = x,h*.72,'center'
+                half_width=min(w*.157,max(size*1.49,self._title.measure(title)/2+6,value_font.measure(value)/2+6))
+                box=(x-half_width,max(2,y-size*1.12),x+half_width,h-2)
             self.create_text(tx,ty,text=title,fill=WHITE if hover else '#d5e9f1',anchor=anchor,
                              font=self._title,tags=(tag,'station_title'))
             self.create_text(tx,ty+self._title.metrics('linespace')+1,text=value,fill=color,anchor=anchor,
-                             font=self._number,tags=(tag,'station_status'))
+                             font=value_font,tags=(tag,'station_status'))
             self._boxes.append(box)
             if i == self._focus and has_focus:
                 self.create_rectangle(*box,outline=PURPLE,dash=(3,3))

@@ -31,7 +31,7 @@ def _percent(ratio, places):
     return format(value, ",f").rstrip("0").rstrip(".") + "%"
 
 
-def _usage_point(review, row, places=1):
+def _usage_point(review, row, places=2):
     name = row.get("name") or ""
     key = row.get("tracking_id") or ""
     status = row.get("status")
@@ -178,61 +178,122 @@ class QuotaUsageChart(ttk.Frame):
                 right = mid - 1
         return name[:left] + "…"
 
+    def _beam(self, x1, x2, y, dx, dy, thickness, faces, tag):
+        if x2 <= x1:
+            return
+        top, front, side, rim = faces
+        self.canvas.create_polygon(x1, y, x2, y, x2, y+thickness, x1, y+thickness,
+                                   fill=front, outline="", tags=(tag, "beam_front"))
+        self.canvas.create_polygon(x2, y, x2+dx, y-dy, x2+dx, y-dy+thickness, x2, y+thickness,
+                                   fill=side, outline="", tags=(tag, "beam_side"))
+        self.canvas.create_polygon(x1, y, x1+dx, y-dy, x2+dx, y-dy, x2, y,
+                                   fill=top, outline="", tags=(tag, "beam_top"))
+        self.canvas.create_line(x1, y, x2, y, x2+dx, y-dy, fill=rim, tags=tag)
+
     def _draw(self, _event=None):
-        canvas = self.canvas
-        width = canvas.winfo_width()
+        c = self.canvas
+        width = c.winfo_width()
         bg, ink, muted, rail, lavender, aqua, coral = _chart_colors(self)
-        canvas.configure(background=bg)
-        canvas.delete("all")
+        c.configure(background=bg)
+        c.delete("all")
         if not self._points:
             empty = "暂无已填写的人员" if self._current else "打开账本后可查看人员额度"
-            canvas.create_text(2, self._row / 2, text=empty, fill=muted, font=self._small_font, anchor="w")
+            c.create_text(2, self._row / 2, text=empty, fill=muted, font=self._small_font, anchor="w")
             return
-        right = width - self._num_font.measure(">9,999%") - 12
+        dark = sum(self.winfo_rgb(bg)) < 3 * 32768
+        bed = ("#304963", "#1f3449", "#40596e", "#678094") if dark else (
+               "#dce7ef", "#bdcedd", "#a8bdcf", "#748c9b")
+        water = ("#73ded1", "#29898b", "#42aba7", "#bef8ec") if dark else (
+                 "#56bac0", "#23767c", "#398b91", "#155d63")
+        excess = ("#ffb2a0", "#ae554e", "#d87e6d", "#ffe2d9") if dark else (
+                  "#ef9984", "#ac4c44", "#bf6854", "#79362e")
+        estimate = ("#aa9cdd", "#655d8a", "#867da5", "#d2c7ee") if dark else (
+                    "#ac9cd3", "#8674ab", "#9685b7", "#6a538f")
+        dx = max(6, round(self._row * .23))
+        dy = max(4, round(self._row * .14))
+        thickness = max(5, round(self._row * .2))
+        right = width - self._num_font.measure("≥9,999.99%") - dx - 5
         left = min(self._name_font.measure("额度管理示例人员名称") + 8, int(width * .33))
-        # At tiny widths keep names and numbers accessible without overlapping the plot.
-        plot = right - left >= self._small_font.measure("100%") * 2
-        threshold = left + (right - left) * .8
+        span = right - left
+        plot = span >= self._small_font.measure("100%") * 2
+        threshold = left + span * .8
+        bottom = self._axis + len(self._points) * self._row - 1
         if plot:
-            floor_top = self._axis - 2
-            floor_bottom = self._axis + len(self._points) * self._row - 1
-            # The front edge stays exactly at 100%. The oblique back edge
-            # shows depth without shifting the data points or their scale.
-            canvas.create_polygon(threshold, floor_top, threshold+6, floor_top-4,
-                                  threshold+6, floor_bottom-4, threshold, floor_bottom,
-                                  fill=lavender, stipple="gray12", outline="", tags="threshold_plane")
-            canvas.create_line(threshold+6, floor_top-4, threshold+6, floor_bottom-4,
-                               fill=rail, tags="threshold_back")
-            canvas.create_text(left, 1, text="0%", anchor="nw", fill=muted, font=self._small_font)
-            canvas.create_text(threshold, 1, text="100%", anchor="n", fill=lavender, font=self._small_font)
-            canvas.create_line(threshold, self._axis - 2, threshold, self._axis + len(self._points) * self._row,
-                               fill=lavender, dash=(2, 4), tags="threshold")
+            field = "#122b3b" if dark else "#eff5f8"
+            c.create_polygon(left-3, self._axis, left+dx, self._axis-dy, right+dx, self._axis-dy,
+                             right+dx, bottom-dy, right, bottom, left-3, bottom, fill=field, outline="")
+            # The far surface and the over-limit fifth are part of the coordinate
+            # system. Neither is a balance or a statistical estimate.
+            c.create_polygon(left, self._axis, left+dx, self._axis-dy, right+dx, self._axis-dy,
+                             right, self._axis, fill="#1e394a" if dark else "#dae8ef", outline="")
+            c.create_polygon(threshold, self._axis, threshold+dx,self._axis-dy,right+dx,self._axis-dy,
+                             right+dx,bottom-dy,right,bottom,threshold,bottom,
+                             fill="#262c41" if dark else "#f0ecf5",outline="",tags="over_limit_zone")
+            for i in range(6):
+                x = left + span * i/5
+                if i != 4:
+                    c.create_line(x, self._axis, x, bottom, fill=rail, dash=(1, 5))
+            c.create_text(left, 0, text="0%", anchor="nw", fill=muted, font=self._small_font)
+            c.create_text(threshold, 0, text="100%", anchor="n", fill=lavender, font=self._small_font)
+            if span > self._small_font.measure("100%") * 6:
+                c.create_text(left+span*.4, 0, text="50%", anchor="n", fill=muted, font=self._small_font)
+                c.create_text(right+dx, 0, text="125%", anchor="ne", fill=muted, font=self._small_font)
+
+        markers = []
         for index, point in enumerate(self._points):
             top = self._axis + index * self._row
-            y = top + self._row / 2
+            y = top + self._row / 2 - thickness/3
             color = coral if point.group == 0 else aqua if point.group == 1 else muted
             name_space = left - 8 if plot else max(20, right - 6)
-            canvas.create_text(2, top + 2, text=self._short_name(point.name, name_space),
-                               fill=ink, font=self._name_font, anchor="nw")
-            canvas.create_text(2, top + self._name_font.metrics("linespace") + 2, text=point.status,
-                               fill=color, font=self._small_font, anchor="nw")
-            canvas.create_text(width - 2, y, text=point.label, fill=color, font=self._num_font, anchor="e")
+            c.create_text(2, top + 2, text=self._short_name(point.name, name_space),
+                          fill=ink, font=self._name_font, anchor="nw")
+            c.create_text(2, top + self._name_font.metrics("linespace") + 2, text=point.status,
+                          fill=color, font=self._small_font, anchor="nw")
+            c.create_text(width - 2, y, text=point.label, fill=color, font=self._num_font, anchor="e")
             if plot:
-                canvas.create_line(left, y, left+5, y-3, right+5, y-3, right, y,
-                                   fill=rail, width=1)
-                canvas.create_line(left, y, right, y, fill=rail, width=2)
+                c.create_polygon(left+2,y+thickness+4, right,y+thickness+4,
+                                 right+dx,y+thickness-dy+4, right+dx,y+thickness-dy+6,
+                                 right,y+thickness+7,left+2,y+thickness+7,
+                                 fill="#0e2232" if dark else "#d5e1e8",outline="")
+                self._beam(left, right, y, dx, dy, thickness, bed, "channel")
                 if point.ratio is not None:
                     clipped = min(point.ratio, Decimal("1.25"))
-                    end = left + (right - left) * float(clipped / Decimal("1.25"))
-                    canvas.create_line(left, y, end, y, fill=color, width=3)
-                    if point.ratio > clipped:
-                        canvas.create_line(end - 6, y - 4, end, y, end - 6, y + 4, fill=color, width=2, tags="overflow")
-                    else:
-                        canvas.create_oval(end-7, y-7, end+7, y+7, fill=color, stipple="gray25",
-                                           outline="", tags="value_halo")
-                        canvas.create_oval(end-4, y-4, end+4, y+4, fill=color, outline=bg, width=1, tags="value_point")
-            if self._key == (point.name, point.tracking_id) and canvas.focus_get() is canvas:
-                canvas.create_rectangle(1, top, width-1, top+self._row-1, outline=lavender, dash=(2, 2))
+                    end = left + span * float(clipped / Decimal("1.25"))
+                    measured = point.group in {0, 1}
+                    self._beam(left, min(end, threshold), y, dx, dy, thickness,
+                               water if measured else estimate, "measured" if measured else "lower_bound")
+                    if point.ratio > 1:
+                        self._beam(threshold, end, y, dx, dy, thickness, excess if measured else estimate, "excess")
+                    markers.append((end, y, color if measured else lavender, point.ratio > clipped,
+                                    point.ratio > 1 and measured))
+                # Tick cuts cross the real top face without lengthening the filled segment.
+                for i in (1, 2, 3):
+                    x = left + span * i/5
+                    c.create_line(x, y, x+dx, y-dy, fill=rail, tags="division")
+            if self._key == (point.name, point.tracking_id) and str(c.tk.call("focus")) == str(c):
+                c.create_rectangle(1, top, width-1, top+self._row-1, outline=lavender, dash=(2, 2))
+
+        if plot:
+            # This translucent cross section intersects every beam precisely at 100%.
+            cap_top = self._axis + 1
+            c.create_polygon(threshold, cap_top, threshold+dx, cap_top-dy,
+                             threshold+dx, bottom-dy, threshold, bottom,
+                             fill=lavender, stipple="gray25", outline="", tags="threshold_plane")
+            c.create_line(threshold+dx, cap_top-dy, threshold+dx, bottom-dy,
+                          fill=lavender, dash=(2, 4), tags="threshold_back")
+            c.create_line(threshold, cap_top, threshold, bottom, fill=lavender, dash=(4, 3), tags="threshold")
+            c.create_line(threshold, cap_top, threshold+dx, cap_top-dy, fill=lavender)
+            c.create_line(threshold, bottom, threshold+dx, bottom-dy, fill=lavender)
+        for x, y, color, overflow, crossed in markers:
+            if crossed:
+                # This flag has a fixed-size glyph; its stem still marks the exact cap.
+                c.create_line(x, y-1, x, y-dy-7, fill=color, width=2, tags="crossing_flag")
+                c.create_polygon(x, y-dy-7, x+7, y-dy-7, x, y-dy-2, fill=color, outline="", tags="crossing_flag")
+            if overflow:
+                c.create_line(x-4, y-3, x+2, y+2, x-4, y+7, fill=color, width=2, tags="overflow")
+            else:
+                c.create_oval(x-6, y-5, x+6, y+7, fill=color, stipple="gray25", outline="", tags="value_halo")
+                c.create_oval(x-3, y-2, x+3, y+4, fill=color, outline=bg, tags="value_point")
 
 
 

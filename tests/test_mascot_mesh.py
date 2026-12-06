@@ -37,7 +37,8 @@ class MascotMeshTests(unittest.TestCase):
             self.root.geometry(f'{width}x{height}')
             self.root.update()
             self.assertEqual({self.mesh.type(i) for i in self.mesh.find_withtag('figure')},
-                             {'line','polygon','oval'})
+                             {'line','polygon','oval','image'})
+            self.assertEqual(set(self.mesh._detail_items), {'face','headband','left-fin','right-fin','rice'})
             x0,y0,x1,y1 = self.mesh.bbox('figure')
             self.assertGreater(x0, 0)
             self.assertGreater(y0, 0)
@@ -89,6 +90,7 @@ class MascotMeshTests(unittest.TestCase):
         self.mesh.pack_forget()
         self.root.update()
         self.assertIsNone(self.mesh._timer)
+
         self.mesh.set_members([{'key':'fresh','amount':'¥13.07'}])
         self.mesh.pack(fill='both',expand=True)
         self.root.update()
@@ -102,3 +104,38 @@ class MascotMeshTests(unittest.TestCase):
         self.mesh.set_animated(False)
         self.root.update()
         self.assertIsNone(self.mesh._timer)
+
+    def test_idle_animation_only_updates_the_small_pulse_surface(self):
+        model = self.mesh
+        static = model.find_all()
+        coordinates = [model.coords(i) for i in model.find_withtag('figure')]
+        model.set_animated(True)
+        self.root.update()
+        self.assertEqual(model.find_all(), static)
+        self.assertEqual([model.coords(i) for i in model.find_withtag('figure')], coordinates)
+        self.assertGreater(len(model._pulse.coords(model._pulse_path)), 4)
+        model.set_animated(False)
+        self.root.update()
+        self.assertIsNone(model._timer)
+
+    def test_expired_pulse_stays_asleep_across_readings_and_reopens_on_input(self):
+        model = self.mesh
+        model.set_animated(True)
+        self.root.update()
+        model._stop()
+        model._active_until = 0
+        model._frame()
+        self.assertIsNone(model._timer)
+        model.set_members([{'key':'member','name':'当前人员','amount':'¥0.01'}])
+        self.assertIn('¥0.01', self.texts())
+        self.assertIsNone(model._timer)
+        model._press(SimpleNamespace(x=3,y=3))
+        self.assertIsNotNone(model._timer)
+        model._release(SimpleNamespace(x=3,y=3))
+        model.set_animated(False)
+        self.root.update()
+        model._rotate(.1,0)
+        self.assertAlmostEqual(model.yaw,model.INITIAL_YAW+.1)
+        model._stop()
+        model._frame()
+        self.assertIsNone(model._timer)

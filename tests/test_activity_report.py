@@ -44,6 +44,22 @@ class ActivityReportTests(unittest.TestCase):
         self.assertEqual(frame.raw_text.get("1.0", "end").strip(), "")
         self.assertEqual(frame.timeline_text.get("1.0", "end").strip(), "")
 
+    def test_time_header_shares_only_explicit_common_utc8_and_raw_evidence_stays_exact(self):
+        frame = ActivityReportFrame(self.root, on_locate=Mock())
+        stamp = "2026-11-24T12:01:00.123+08:00"
+        event = {"id": 1, "kind": "snapshot", "created": stamp}
+        frame.show([event], [], ledger="A")
+        self.assertEqual(frame.tree.heading("when", "text"), "记录时间（UTC+8）")
+        self.assertEqual(frame.tree.set("1", "when"), "2026-11-24 12:01:00.123")
+        self.assertEqual(json.loads(frame.raw_text.get("1.0", "end"))["created"], stamp)
+        for mixed in ("2026-11-24T11:00:00Z", "2026-11-24T11:00:00", "旧记录+08:00", None):
+            with self.subTest(created=mixed):
+                frame.show([event, dict(event, id=2, created=mixed)], [], ledger="A")
+                self.assertEqual(frame.tree.heading("when", "text"), "记录时间")
+                self.assertTrue(frame.tree.set("1", "when").endswith("+08:00"))
+        frame.clear()
+        self.assertEqual(frame.tree.heading("when", "text"), "记录时间")
+
     def test_current_unresolved_record_remains_reachable_outside_recent_event_window(self):
         locate = Mock()
         frame = ActivityReportFrame(self.root, on_locate=locate)

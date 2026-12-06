@@ -23,6 +23,33 @@ class FeeReviewTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(release_tk_fixture, self)
 
+    def test_embedded_view_keeps_evidence_available_and_filters_stable(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
+        frame = FeeReviewFrame(root, integrated=True)
+        data = replace(review([ledger_row(1), ledger_row(2, status="skipped", amount=-1)]),
+                       coverage_text="已覆盖 1 枚；未覆盖金额仅为已知下界。")
+        frame.show(data)
+        self.assertEqual(frame.observation.get(), data.observed_text)
+        self.assertIn("跳过 1", frame.shown.get())
+        self.assertFalse(frame.basis_panel.winfo_manager())
+        frame.filter.set("纳入管理")
+        frame.tree.selection_set("0")
+        frame.evidence_toggle.invoke()
+        self.assertEqual(frame.basis_panel.winfo_manager(), "grid")
+        self.assertIn(data.account_text, frame.context.get())
+        self.assertIn(data.basis_text, frame.context.get())
+        self.assertIn("永久撤销", frame.budget.get())
+        self.assertIn("已知下界", frame.coverage.get())
+        frame.show(replace(data, fees_current=False))
+        self.assertIn("费用待更新", frame.observation.get())
+        frame.evidence_toggle.invoke()
+        self.assertFalse(frame.basis_panel.winfo_manager())
+        self.assertEqual(frame.tree.selection(), ("0",))
+        self.assertEqual(frame.filter.get(), "纳入管理")
+
     def test_amount_source_and_management_filters_follow_the_displayed_snapshot(self):
         root = tk.Tk()
         root.withdraw()

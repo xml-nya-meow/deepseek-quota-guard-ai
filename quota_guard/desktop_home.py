@@ -6,17 +6,18 @@ from .fee_review import FeeReviewFrame, amount_text
 from .gateway_ui import GatewayPanel
 from .whale_art import window_icon
 from .quota_observatory import QuotaObservatory
+from .coverage_meter import CoverageMeter, RouteIcon
 from .workspace_scene import WorkspaceScene
 from .window_layout import watch_writes
 ROUTES = (
-    ("overview", "总览", "总览", "\ue80f"),
-    ("people", "人员与额度", "人员", "\ue716"),
-    ("fees", "费用核对", "费用", "\ue8c7"),
-    ("manage", "自动管理", "巡检", "\ue9d9"),
-    ("recovery", "撤销与恢复", "恢复", "\ue81c"),
-    ("gateway", "团队网关", "网关", "\ue968"),
-    ("activity", "运行日志", "日志", "\ue8fd"),
-    ("settings", "设置", "设置", "\ue713"),
+    ("overview", "总览", "总览"),
+    ("people", "人员与额度", "人员"),
+    ("fees", "费用核对", "费用"),
+    ("manage", "自动管理", "巡检"),
+    ("recovery", "撤销与恢复", "恢复"),
+    ("gateway", "团队网关", "网关"),
+    ("activity", "运行日志", "日志"),
+    ("settings", "设置", "设置"),
 )
 
 
@@ -86,11 +87,12 @@ class DesktopHome:
         self.mark = window_icon(app.root)
         self.nav_items = {}
         self.compact = False
+        self.room_for_meter = False
         self.prefer_compact = None
         self.rail = rail = ttk.Frame(app.root, style="Shell.Rail.TFrame", width=180)
         rail.pack(side="left", fill="y")
         rail.pack_propagate(False)
-        brand = ttk.Frame(rail, style="Shell.Rail.TFrame", padding=(8, 14))
+        brand = ttk.Frame(rail, style="Shell.Rail.TFrame", padding=(8, 10))
         brand.pack(fill="x")
         if self.mark is not None:
             ttk.Label(brand, image=self.mark, style="Shell.Rail.TLabel").pack(side="left", padx=(4, 6))
@@ -106,10 +108,10 @@ class DesktopHome:
         top = ttk.Frame(app.root, padding=(12, 8))
         top.pack(fill="x")
         self.page_name = tk.StringVar()
-        self.collapse = ttk.Button(top, text="收起导航", command=self.toggle_sidebar, style="Shell.Tool.TButton")
-        self.collapse.pack(side="left")
-        self.caption = ttk.Label(top, textvariable=self.page_name, font=("Microsoft YaHei UI", 12, "bold"))
-        self.caption.pack(side="left", padx=10)
+        self.collapse = ttk.Button(top, text="‹ 收起", width=6, command=self.toggle_sidebar, style="Shell.Tool.TButton")
+        self.collapse.pack(side="left", padx=(0, 12))
+        self.caption = ttk.Label(top, textvariable=self.page_name, font=("Microsoft YaHei UI", 16, "bold"))
+        self.caption.pack(side="left")
         self.detach = ttk.Button(top, text="独立窗口", style="Shell.Tool.TButton", command=lambda: self.deck.toggle_window())
         self.detach.pack(side="right")
         self.state_badge = ttk.Label(top, textvariable=self.status, style="Workspace.State.TLabel", padding=(6, 3))
@@ -121,9 +123,10 @@ class DesktopHome:
         self.deck.pack(fill="both", expand=True)
         pages = {}
         self.scenes = {}
-        for key, title, short, glyph in ROUTES:
+        for key, title, short in ROUTES:
             if key == "fees":
-                factory = lambda owner: FeeReviewFrame(owner, on_start=app._button_command("start", app.start))
+                factory = lambda owner: FeeReviewFrame(owner, on_start=app._button_command("start", app.start),
+                                                      integrated=True)
             elif key == "gateway":
                 factory = lambda owner: GatewayPanel(owner, home_folder=app.home_folder)
             else:
@@ -135,12 +138,12 @@ class DesktopHome:
                 self.scenes[key] = scene
             row = ttk.Frame(rail, style="Shell.Rail.TFrame")
             row.pack(fill="x", padx=6, pady=1)
-            icon = ttk.Label(row, text=glyph, style="Shell.Icon.TLabel", font=("Segoe MDL2 Assets", 13))
-            icon.pack(side="left", fill="y", ipadx=5)
+            icon = RouteIcon(row, key, self.go)
+            icon.pack(side="left", fill="y")
             button = ttk.Button(row, text=title, style="Shell.Nav.TButton", command=lambda k=key: self.go(k))
             button.pack(side="left", fill="x", expand=True)
-            icon.bind("<Button-1>", lambda e, k=key: self.go(k))
             self.nav_items[key] = (row, icon, button, title, short)
+        self.coverage_meter = CoverageMeter(rail, lambda: self.go('fees'))
         app.overview_tab = pages["overview"]
         app.people_tab = pages["people"]
         app.fee_review = pages["fees"]
@@ -161,13 +164,13 @@ class DesktopHome:
 
     def _selected_page(self, key):
         app = self.app
-        self.page_name.set(self.deck.titles[key])
+        self.page_name.set('额度观测台' if key == 'overview' else self.deck.titles[key])
         app.main_content = self.deck.scrollers[key]
         self.detach.configure(text="停靠到主窗口" if key in self.deck.detached else "独立窗口")
         for route, (row, icon, button, _, _) in self.nav_items.items():
             chosen = route == key
             row.configure(style="Shell.Selected.TFrame" if chosen else "Shell.Rail.TFrame")
-            icon.configure(style="Shell.ChosenIcon.TLabel" if chosen else "Shell.Icon.TLabel")
+            icon.choose(chosen)
             button.configure(style="Shell.Selected.TButton" if chosen else "Shell.Nav.TButton")
         if key in {"fees", "overview"} and hasattr(app, "desktop"):
             app._refresh_fee_review()
@@ -193,6 +196,7 @@ class DesktopHome:
         for route in visible:
             if route in self.scenes:
                 self.scenes[route].show(facts)
+        self.coverage_meter.show((facts['complete'], facts['managed']))
 
     def _scene_action(self, action):
         route, command = action.split('.')
@@ -241,10 +245,16 @@ class DesktopHome:
 
     def _fit_shell(self, event):
         if event.widget is self.app.root:
+            self.room_for_meter = event.height >= self.app.root.winfo_pixels('420p')
             narrow = event.width < self.app.root.winfo_pixels('620p')
             self._size_rail(narrow if self.prefer_compact is None else self.prefer_compact)
 
     def _size_rail(self, compact):
+        if self.room_for_meter and not compact and self.app.config:
+            if not self.coverage_meter.winfo_manager():
+                self.coverage_meter.pack(side='bottom', fill='x', padx=10, pady=12)
+        else:
+            self.coverage_meter.pack_forget()
         if compact == self.compact:
             return
         self.compact = compact
@@ -253,12 +263,12 @@ class DesktopHome:
             self.brand.pack_forget()
         else:
             self.brand.pack(side="left")
-        self.collapse.configure(text="展开导航" if compact else "收起导航")
+        self.collapse.configure(text="› 展开" if compact else "‹ 收起")
         for key, (row, icon, button, title, short) in self.nav_items.items():
             if compact:
                 icon.pack_forget()
             elif not icon.winfo_manager():
-                icon.pack(side="left", before=button, fill="y", ipadx=5)
+                icon.pack(side="left", before=button, fill="y")
             button.configure(text=short if compact else title)
 
     @staticmethod
@@ -295,11 +305,11 @@ class DesktopHome:
             self.button(tools, key, name, action).grid(row=0, column=i, sticky='ew', padx=(0, 3))
         search = ttk.Frame(pane)
         search.pack(fill='x', pady=(0, 5))
-        ttk.Label(search, text='查找名称或 Tracking ID').pack(side='left')
         self.people_query = tk.StringVar()
         self.people_filter = tk.StringVar(pane, '全部人员')
         ttk.Combobox(search, state='readonly', width=10, textvariable=self.people_filter,
                      values=('全部人员','受管已绑定','受管待绑定')).pack(side='left', padx=(0, 4))
+        ttk.Label(search, text='查找名称或 Tracking ID').pack(side='left', padx=(7, 0))
         ttk.Entry(search, textvariable=self.people_query, width=18).pack(side='left', fill='x', expand=True, padx=6)
         ttk.Button(search, text='清除', command=lambda: self.people_query.set('')).pack(side='right')
         summary = ttk.Label(pane, textvariable=self.roster_summary, style="Muted.TLabel", wraplength=820)
@@ -313,8 +323,9 @@ class DesktopHome:
         app.tree = ttk.Treeview(grid, columns=cols, show="headings", selectmode="browse", height=6)
         for col, column_label, width in zip(cols, ("Key 名称 / 人员", "个人额度（元）", "公共额度（元）",
                                               "累计费用（元）", "当前状态"), (174, 115, 115, 125, 225)):
-            app.tree.heading(col, text=column_label)
-            app.tree.column(col, width=width, minwidth=78, anchor="w" if col in {"name", "status"} else "e")
+            anchor = 'w' if col == 'name' else 'center' if col == 'status' else 'e'
+            app.tree.heading(col, text=column_label, anchor=anchor)
+            app.tree.column(col, width=width, minwidth=78, anchor=anchor)
         app.tree.grid(row=0, column=0, sticky="nsew")
         vertical = ttk.Scrollbar(grid, orient="vertical", command=app.tree.yview)
         vertical.grid(row=0, column=1, sticky="ns")
@@ -456,5 +467,6 @@ class DesktopHome:
             self.empty.place(in_=app.tree, relx=.5, rely=.56, anchor="center")
         self.row_menu.configure(state="normal" if app.tree.selection() else "disabled")
         self.observatory.show(app)
+        self._size_rail(self.compact)
         self.operation_views.refresh()
         self._update_scenes()

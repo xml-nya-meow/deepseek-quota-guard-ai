@@ -1,4 +1,5 @@
 from datetime import date
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 import tempfile
@@ -9,6 +10,7 @@ from tk_cleanup import release_tk_fixture
 
 from quota_guard import appearance
 from quota_guard.core import Person
+from quota_guard.fee_review import FeeReviewData
 from quota_guard.ui import App
 
 
@@ -39,6 +41,8 @@ class WhaleDesktopTests(unittest.TestCase):
         self.root.update()
         self.assertTrue(self.home.observatory.mesh.winfo_ismapped())
         self.assertFalse(self.home.observatory.metrics.winfo_ismapped())
+        self.assertTrue(self.home.observatory.entry_points.winfo_ismapped())
+        self.assertFalse(self.home.observatory.panels.winfo_ismapped())
         self.assertEqual(self.home.primary_key, 'setup')
         self.assertEqual(self.app.review_tabs.tab(self.home.gateway_tab, 'text'), '团队网关')
         self.app.review_tabs.select(self.home.gateway_tab)
@@ -93,6 +97,26 @@ class WhaleDesktopTests(unittest.TestCase):
         self.assertIsNone(self.app.browser)
         self.assertFalse(self.app.observing)
         self.assertEqual(self.app.store.unresolved_actions(), [])
+
+    def test_selected_balance_distinguishes_exact_spend_from_historical_or_partial_evidence(self):
+        row = dict(name='合成甲', tracking_id='fixture-bound', amount=Decimal('25'), share=Decimal('80'),
+                   spent=Decimal('25.12'), complete=True, status='pending')
+        screen = self.home.observatory
+        screen.review = FeeReviewData((row,), Decimal('160'), 2, Decimal('80'), '', '', '', True, True)
+        screen.rows = {'fixture-bound': row}
+        screen.selected = 'fixture-bound'
+        screen._inspect()
+        self.assertEqual((screen.remaining_title.get(), screen.remaining.get()), ('已超出额度', '¥0.12'))
+        row['spent'] = Decimal('24.75')
+        screen._inspect()
+        self.assertEqual((screen.remaining_title.get(), screen.remaining.get()), ('可用额度', '¥0.25'))
+        screen.review = replace(screen.review, fees_current=False)
+        screen._inspect()
+        self.assertEqual(screen.remaining.get(), '—')
+        screen.review = replace(screen.review, fees_current=True)
+        row['spent_is_lower_bound'] = True
+        screen._inspect()
+        self.assertEqual(screen.remaining.get(), '—')
 
     def test_all_pages_detach_and_a_wheel_event_scrolls_only_its_owner(self):
         self.root.deiconify()

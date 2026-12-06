@@ -135,12 +135,14 @@ class FeeReviewFrame(ttk.Frame):
 
     FILTERS = ("全部", "纳入管理", "已达线", "费用待补全", "历史金额", "待核实原操作", "跳过")
 
-    def __init__(self, parent, *, on_start=None):
+    def __init__(self, parent, *, on_start=None, integrated=False):
         super().__init__(parent, padding=(14, 10))
         self.data = None
+        self.integrated = integrated
         self.columnconfigure(0, weight=1)
         self.rowconfigure(5, weight=1)
         self.context = tk.StringVar(self)
+        self.observation = tk.StringVar(self)
         self.budget = tk.StringVar(self)
         self.coverage = tk.StringVar(self)
         self.search = tk.StringVar(self)
@@ -151,26 +153,40 @@ class FeeReviewFrame(ttk.Frame):
         self.values = [tk.StringVar(self, "—") for _ in range(4)]
         heading = ttk.Frame(self)
         heading.grid(row=0, column=0, sticky="ew")
-        ttk.Label(heading, text="费用核对", style="Title.TLabel").pack(side="left")
+        heading.columnconfigure(0, weight=1)
+        if integrated:
+            summary = ttk.Label(heading, textvariable=self.observation, style="Muted.TLabel", wraplength=480)
+            summary.grid(row=0, column=0, sticky="w")
+            self.reveal = tk.BooleanVar(self, False)
+            self.evidence_toggle = ttk.Checkbutton(heading, text="核对依据", variable=self.reveal,
+                                                   command=self._toggle_basis)
+            self.evidence_toggle.grid(row=0, column=1, padx=6)
+        else:
+            ttk.Label(heading, text="费用核对", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         self.start_button = None
         if on_start is not None:
             self.start_button = ttk.Button(heading, text="启动全自动管理", command=on_start,
                                           style="Workspace.Primary.TButton")
-            self.start_button.pack(side="right")
-        context = ttk.Label(self, textvariable=self.context, style="Muted.TLabel", wraplength=650, justify="left")
-        context.grid(row=1, column=0, sticky="w", pady=(3, 4))
-        body = ttk.Frame(self)
-        body.grid(row=2, column=0, sticky="ew", pady=(2, 6))
-        cards = []
-        for index, label in enumerate(("纳入管理", "跳过", "费用待补全", "已达线")):
-            body.columnconfigure(index, weight=1, uniform="metric")
-            group = ttk.Frame(body, style="Workspace.Card.TFrame", padding=(12, 7))
-            group.grid(row=0, column=index, sticky="ew", padx=(0, 4))
-            ttk.Label(group, text=label, style="Workspace.Caption.TLabel").pack(anchor="w")
-            ttk.Label(group, textvariable=self.values[index], style="Workspace.Value.TLabel").pack(anchor="w")
-            cards.append(group)
-        info = ttk.Frame(self)
+            self.start_button.grid(row=0, column=2, sticky="e")
+        info = self.basis_panel = ttk.Frame(self)
         info.grid(row=3, column=0, sticky="ew")
+        context = ttk.Label(info if integrated else self, textvariable=self.context,
+                            style="Muted.TLabel", wraplength=650, justify="left")
+        cards = []
+        if integrated:
+            context.pack(anchor="w", pady=(4, 2))
+            info.grid_remove()
+        else:
+            context.grid(row=1, column=0, sticky="w", pady=(3, 4))
+            body = ttk.Frame(self)
+            body.grid(row=2, column=0, sticky="ew", pady=(2, 6))
+            for index, label in enumerate(("纳入管理", "跳过", "费用待补全", "已达线")):
+                body.columnconfigure(index, weight=1, uniform="metric")
+                group = ttk.Frame(body, style="Workspace.Card.TFrame", padding=(12, 7))
+                group.grid(row=0, column=index, sticky="ew", padx=(0, 4))
+                ttk.Label(group, text=label, style="Workspace.Caption.TLabel").pack(anchor="w")
+                ttk.Label(group, textvariable=self.values[index], style="Workspace.Value.TLabel").pack(anchor="w")
+                cards.append(group)
         budget = ttk.Label(info, textvariable=self.budget, wraplength=650, justify="left")
         budget.pack(anchor="w")
         coverage = ttk.Label(info, textvariable=self.coverage, style="Muted.TLabel", wraplength=850, justify="left")
@@ -211,6 +227,13 @@ class FeeReviewFrame(ttk.Frame):
 
         def wrap(event):
             width = max(180, event.width - 32)
+            if integrated:
+                controls = self.evidence_toggle.winfo_reqwidth() + 16
+                if self.start_button is not None:
+                    controls += self.start_button.winfo_reqwidth()
+                remaining = max(100, width - controls)
+                if int(summary.cget("wraplength")) != remaining:
+                    summary.configure(wraplength=remaining)
             cols = 2 if width < self.winfo_pixels("350p") else 4
             if cols != self._card_columns:
                 self._card_columns = cols
@@ -225,9 +248,16 @@ class FeeReviewFrame(ttk.Frame):
         watch_writes(self, self.filter, self._render_rows)
         self.clear()
 
+    def _toggle_basis(self):
+        if self.reveal.get():
+            self.basis_panel.grid()
+        else:
+            self.basis_panel.grid_remove()
+
     def clear(self):
         self.data = None
         self.context.set("新建或打开账本，登录后读取费用。")
+        self.observation.set(self.context.get())
         self.budget.set("")
         self.coverage.set("")
         for variable in self.values:
@@ -239,7 +269,14 @@ class FeeReviewFrame(ttk.Frame):
             return
         previous_id = self._selected_id()
         self.data = data
-        self.context.set(f"{data.account_text}   ·   {data.basis_text}\n{data.observed_text}")
+        basis = f"{data.account_text}   ·   {data.basis_text}"
+        self.context.set(basis if self.integrated else f"{basis}\n{data.observed_text}")
+        observation = [data.observed_text] if data.observed_text else []
+        if not data.identity_current:
+            observation.append("身份待核验")
+        elif not data.fees_current:
+            observation.append("费用待更新")
+        self.observation.set(" · ".join(observation))
         self.budget.set(data.budget_text + "。达到个人或公共额度时，开启全自动管理会复核并永久撤销对应 Key。")
         coverage = data.coverage_text
         if any(data.needs_fees(row) and data.candidate(row) for row in data.rows):
@@ -282,7 +319,10 @@ class FeeReviewFrame(ttk.Frame):
         if view:
             self.tree.yview_moveto(view[0])
         self._select()
-        self.shown.set(f"显示 {count} / {len(self.data.rows)} 行")
+        shown = f"显示 {count} / {len(self.data.rows)} 行"
+        if self.integrated and self.values[1].get() != "0":
+            shown += f" · 跳过 {self.values[1].get()}"
+        self.shown.set(shown)
 
     def _selected_id(self):
         selection = self.tree.selection()

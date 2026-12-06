@@ -28,10 +28,10 @@ PALETTES = {
         'selection': '#066480', 'selection_text': '#ffffff', 'focus': '#007c9b',
     },
     'dark': {
-        'background': '#0d1d2c', 'panel': '#162b3d', 'input': '#0c2030',
+        'background': '#0a1422', 'panel': '#13253a', 'input': '#0b1b2b',
         'text': '#edf6fb', 'muted': '#abc2d2', 'warning': '#ffd08a',
         'danger': '#ff9ba7', 'disabled': '#93aaba', 'disabled_background': '#243b4b',
-        'border': '#395567', 'button': '#1d3547', 'hover': '#294b60',
+        'border': '#31485d', 'button': '#20364a', 'hover': '#2b4c61',
         'selection': '#116783', 'selection_text': '#ffffff', 'focus': '#71d8e5',
     },
 }
@@ -120,19 +120,23 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
                     font=('Microsoft YaHei UI', 9))
     style.configure('Workspace.Value.TLabel', background=p['panel'], foreground=p['text'],
                     font=('Microsoft YaHei UI', 16, 'bold'))
+    style.configure('Workspace.Balance.TLabel', background=p['panel'],
+                    foreground='#087c70' if theme == 'light' else '#88e6d7', font=('Consolas', 20, 'bold'))
+    style.configure('Workspace.Over.TLabel', background=p['panel'],
+                    foreground='#ac452c' if theme == 'light' else '#ffab88', font=('Consolas', 20, 'bold'))
+    style.configure('Workspace.Section.TLabel', background=p['panel'], foreground=p['text'],
+                    font=('Microsoft YaHei UI', 12, 'bold'))
     style.configure('Workspace.State.TLabel', background=p['panel'], foreground=p['muted'],
                     font=('Microsoft YaHei UI', 10, 'bold'))
     style.configure('Workspace.Active.TLabel', background='#c8efe7' if theme == 'light' else '#16463e',
                     foreground='#0c6156' if theme == 'light' else '#a5f2da',
                     font=('Microsoft YaHei UI', 10, 'bold'))
     style.configure('Workspace.Empty.TLabel', background=p['panel'], foreground=p['muted'])
-    rail = '#0b2239'
+    rail = '#0d1b2e'
     selected = '#16536b'
     style.configure('Shell.Rail.TFrame', background=rail)
     style.configure('Shell.Selected.TFrame', background=selected)
     style.configure('Shell.Rail.TLabel', background=rail, foreground='#effbff')
-    style.configure('Shell.Icon.TLabel', background=rail, foreground='#8db9cd')
-    style.configure('Shell.ChosenIcon.TLabel', background=selected, foreground='#7ce5e2')
     for name, color, ink in (('Shell.Nav.TButton', rail, '#c5d8e2'),
                              ('Shell.Selected.TButton', selected, '#ffffff')):
         style.configure(name, padding=(5, 8), anchor='w', relief='flat', borderwidth=0,
@@ -140,7 +144,7 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
                         lightcolor=color, darkcolor=color, bordercolor=color)
         style.map(name, background=[('pressed', '#134759'), ('active', '#1a435d')],
                   foreground=[('active', '#ffffff')])
-    style.configure('Shell.Tool.TButton', padding=(6, 4))
+    style.configure('Shell.Tool.TButton', padding=(6, 4), borderwidth=0, relief='flat')
     style.configure('Workspace.Metric.TButton', padding=(0, 2), anchor='w',
                     relief='flat', borderwidth=0, background=p['panel'],
                     foreground=p['muted'], lightcolor=p['panel'], darkcolor=p['panel'])
@@ -158,6 +162,7 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
     style.configure('TLabelframe.Label', background=p['background'], foreground=p['text'])
 
     style.configure('TButton', background=p['button'], foreground=p['text'],
+                    borderwidth=1, relief='flat', lightcolor=p['button'], darkcolor=p['button'],
                     bordercolor=p['border'], focuscolor=p['focus'], padding=(8, 5))
     style.map('TButton',
               background=[('disabled', p['disabled_background']), ('pressed', p['hover']),
@@ -188,7 +193,8 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
     style.map('Treeview', background=[('selected', p['selection'])],
               foreground=[('selected', p['selection_text'])])
     style.configure('Treeview.Heading', background=p['button'], foreground=p['text'],
-                    bordercolor=p['border'], font=('Microsoft YaHei UI', 10, 'bold'))
+                    borderwidth=1, relief='flat', lightcolor=p['button'], darkcolor=p['button'],
+                    bordercolor=p['border'], padding=(5, 5), font=('Microsoft YaHei UI', 10, 'bold'))
     style.map('Treeview.Heading', background=[('active', p['hover'])])
     style.configure('TNotebook', background=p['background'], bordercolor=p['border'])
     style.configure('TNotebook.Tab', background=p['button'], foreground=p['muted'], padding=(10, 6))

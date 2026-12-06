@@ -1,0 +1,45 @@
+{
+  "platform": "Windows 11",
+  "python": "3.12.14",
+  "tk": "8.6.12",
+  "viewport": [
+    640,
+    280
+  ],
+  "pulse_seconds": 3.2,
+  "pose_limit_fps": 12,
+  "stationary": {
+    "wall_seconds": 10.014,
+    "process_cpu_seconds": 0.0,
+    "one_core_percent": 0.0,
+    "rss_before_bytes": 49876992,
+    "rss_after_bytes": 49876992,
+    "frame_callbacks": 0,
+    "pose_renders": 0,
+    "callback_scheduled_at_end": false
+  },
+  "minimized": {
+    "wall_seconds": 10.006,
+    "process_cpu_seconds": 0.0,
+    "one_core_percent": 0.0,
+    "rss_before_bytes": 49885184,
+    "rss_after_bytes": 49885184,
+    "frame_callbacks": 0,
+    "pose_renders": 0,
+    "callback_scheduled_at_end": false
+  },
+  "restored_with_pulse": true,
+  "restored_sleeps": true,
+  "drag_48_motion_events": {
+    "wall_seconds": 1.508,
+    "process_cpu_seconds": 0.5312,
+    "one_core_percent": 35.22,
+    "rss_before_bytes": 49971200,
+    "rss_after_bytes": 51101696,
+    "frame_callbacks": 7,
+    "pose_renders": 4,
+    "callback_scheduled_at_end": true
+  },
+  "post_drag_sleeps": true,
+  "new_reading_stays_asleep": true
+}

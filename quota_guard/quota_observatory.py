@@ -53,11 +53,7 @@ class QuotaObservatory(ttk.Frame):
         self.latest = tk.StringVar(self)
         self.recovery = tk.StringVar(self)
         self._compact = None
-
-        header = ttk.Frame(self)
-        header.pack(fill='x', pady=(0, 7))
-        ttk.Label(header, text='额度观测台', font=('Microsoft YaHei UI', 18, 'bold')).pack(side='left')
-        ttk.Label(header, textvariable=self.latest, style='Muted.TLabel').pack(side='right')
+        self._welcome = True
 
         self.hero = tk.Frame(self, class_='QuotaObservatoryHero', bg=INK, highlightthickness=1, highlightbackground=EDGE)
         self.hero.pack(fill='x')
@@ -71,7 +67,11 @@ class QuotaObservatory(ttk.Frame):
         self.coverage_label = tk.Label(self.controls, textvariable=self.coverage, bg=INK, fg=MUTED,
                                        font=('Microsoft YaHei UI', 9), anchor='w')
         self.coverage_label.pack(fill='x')
-        tk.Frame(self.controls, bg=EDGE, height=1).pack(fill='x', pady=8)
+        self.time_label = tk.Label(self.controls, textvariable=self.latest, fg=MUTED, bg=INK,
+                                   font=('Microsoft YaHei UI', 9), anchor='w')
+        self.time_label.pack(fill='x')
+        self.rule = tk.Frame(self.controls, bg=EDGE, height=1)
+        self.rule.pack(fill='x', pady=8)
         self.next = tk.Label(self.controls, textvariable=home.title, bg=INK, fg=WHITE,
                              font=('Microsoft YaHei UI', 12, 'bold'), anchor='w')
         self.next.pack(fill='x')
@@ -97,7 +97,8 @@ class QuotaObservatory(ttk.Frame):
         self.motion.pack(side='right')
         self.mesh.bind('<<MascotMotionChanged>>', self._motion_label)
         ttk.Button(tools, text='复位视角', style='Workspace.Ghost.TButton', command=self.mesh.reset_view).pack(side='right', padx=4)
-        tk.Label(tools, text='拖动旋转 · 点选人员', fg=MUTED, bg=INK, font=('Microsoft YaHei UI', 9)).pack(side='left')
+        self.gesture = tk.Label(tools, fg=MUTED, bg=INK, font=('Microsoft YaHei UI', 9))
+        self.gesture.pack(side='left')
 
         self.metrics = MetricStrip(self, self._metric_page)
         self.panels = ttk.Frame(self)
@@ -117,6 +118,15 @@ class QuotaObservatory(ttk.Frame):
         self.state_caption = ttk.Label(identity, textvariable=self.selected_state, style='Workspace.Caption.TLabel',
                                       wraplength=150)
         self.state_caption.pack(anchor='w')
+        self.remaining_title = tk.StringVar(self, value='可用额度')
+        self.remaining = tk.StringVar(self, value='—')
+        balance = ttk.Frame(self.inspector, style='Workspace.Card.TFrame')
+        balance.pack(fill='x', pady=(8, 3))
+        self.balance_title = ttk.Label(balance, textvariable=self.remaining_title, style='Workspace.Caption.TLabel')
+        self.balance_title.pack(side='left')
+        self.balance_value = ttk.Label(balance, textvariable=self.remaining, style='Workspace.Balance.TLabel')
+        self.balance_value.pack(side='right')
+        ttk.Separator(self.inspector).pack(fill='x', pady=3)
         for title, var in (('累计费用', self.selected_fee), ('生效额度', self.selected_quota)):
             line = ttk.Frame(self.inspector, style='Workspace.Card.TFrame')
             line.pack(fill='x', pady=(4, 0))
@@ -129,6 +139,21 @@ class QuotaObservatory(ttk.Frame):
         self.pending_button = ttk.Button(self.inspector, textvariable=self.recovery,
                                         style='Workspace.Metric.TButton', command=lambda: home.go('recovery'))
         self.pending_button.pack(anchor='w')
+        self.entry_points = ttk.Frame(self)
+        for col, (title, hint, action, command) in enumerate((
+                ('原有账本', '沿用已保存的名单、费用和待核实记录。', '选择数据文件夹',
+                 lambda: home.app.buttons['folder'].invoke()),
+                ('团队网关', '连接自己的网关，集中管理成员的虚拟 Key。', '进入团队网关',
+                 lambda: home.go('gateway')))):
+            self.entry_points.columnconfigure(col, weight=1, uniform='entry')
+            tile = ttk.Frame(self.entry_points, style='Workspace.Card.TFrame', padding=(12, 10))
+            tile.grid(row=0, column=col, sticky='nsew', padx=(0, 4) if col == 0 else (4, 0))
+            ttk.Label(tile, text=title, style='Workspace.Section.TLabel').pack(anchor='w')
+            text = ttk.Label(tile, text=hint, style='Workspace.Caption.TLabel', wraplength=220)
+            text.pack(fill='x', pady=4)
+            tile.bind('<Configure>', lambda e, label=text: label.configure(wraplength=max(80, e.width-28))
+                      if int(label.cget('wraplength')) != max(80, e.width-28) else None)
+            ttk.Button(tile, text=action, command=command).pack(anchor='w')
         self.bind('<Configure>', self._resize)
         self._arrange(False)
 
@@ -162,13 +187,17 @@ class QuotaObservatory(ttk.Frame):
             self.controls.grid(row=1, column=0, sticky='ew')
             self.chart.grid(row=0, column=0, sticky='nsew')
             self.inspector.grid(row=1, column=0, sticky='ew', pady=(8, 0))
-            self.mesh.configure(height=200)
         else:
-            self.controls.grid(row=0, column=0, sticky='nsew')
+            self.controls.grid(row=0, column=0, sticky='ew')
             self.viewport.grid(row=0, column=1, sticky='nsew')
             self.chart.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
             self.inspector.grid(row=0, column=1, sticky='nsew', padx=(3, 0))
-            self.mesh.configure(height=273)
+        self._size_mascot()
+
+    def _size_mascot(self):
+        height = (220 if self._welcome else 200) if self._compact else (365 if self._welcome else 273)
+        if int(self.mesh.cget('height')) != height:
+            self.mesh.configure(height=height)
 
     def toggle_motion(self):
         self.mesh.set_animated(not self.mesh.animated)
@@ -227,7 +256,20 @@ class QuotaObservatory(ttk.Frame):
         self.coverage.set(f'已核对 {covered} / {len(managed)} 人' if managed else '等待受管人员的本轮账单')
         self.latest.set(f'最近读费 {app.last_fee_read_at}（UTC+8）' if app.last_fee_read_at else '尚无成功读费记录')
         self.recovery.set(f"待核实撤销　{sum(r.get('status') in {'recovery_pending', 'present_unresolved'} for r in app.rows)} 项　›")
+        welcome = not bool(app.config)
+        if welcome != self._welcome:
+            self._welcome = welcome
+            self._size_mascot()
+        self.gesture.configure(text='拖动旋转 · 点选人员' if items else '拖动人物可调整视角')
         if app.config:
+            self.entry_points.pack_forget()
+            if not self.panels.winfo_manager():
+                self.panels.pack(fill='both', expand=True, pady=(9, 0))
+            if not self.amount_label.winfo_manager():
+                for widget in (self.amount_label, self.coverage_label, self.time_label):
+                    widget.pack(fill='x', before=self.rule)
+            self.eyebrow.configure(text='本轮已核对费用')
+            self.next.configure(font=('Microsoft YaHei UI', 12, 'bold'), wraplength=0)
             count = sum(bool(r.get('name')) and r.get('amount') is not None and r['amount'] >= 0 for r in app.rows)
             values = (f'¥{amount_text(app.config.total_budget)}', f'¥{amount_text(app.config.share)}', f'{count} 人',
                       str(sum(review.candidate(r) for r in managed)) if review and review.identity_current else '—')
@@ -236,6 +278,13 @@ class QuotaObservatory(ttk.Frame):
                 self.metrics.pack(fill='x', before=self.panels, pady=(2, 0))
         else:
             self.metrics.pack_forget()
+            self.panels.pack_forget()
+            for widget in (self.amount_label, self.coverage_label, self.time_label):
+                widget.pack_forget()
+            self.eyebrow.configure(text='DeepSeek 额度管理')
+            self.next.configure(font=('Microsoft YaHei UI', 16, 'bold'), wraplength=235, justify='left')
+            if not self.entry_points.winfo_manager():
+                self.entry_points.pack(fill='x', pady=(9, 0))
         self.mesh.set_members(items, selected=self.selected)
         self.chart.show(review)
         self._inspect()
@@ -260,6 +309,9 @@ class QuotaObservatory(ttk.Frame):
     def _inspect(self):
         row = self.rows.get(self.selected)
         self.dial.show(self.review, row)
+        self.remaining_title.set('可用额度')
+        self.remaining.set('—')
+        self.balance_value.configure(style='Workspace.Balance.TLabel')
         if row is None:
             self.selected_name.set('待选择')
             self.selected_state.set('读取后可点选图中人员')
@@ -271,6 +323,15 @@ class QuotaObservatory(ttk.Frame):
         self.selected_state.set(self.review.state(row))
         self.selected_fee.set(self.review.expense(row) + (' 元' if row.get('spent') is not None else ''))
         self.selected_quota.set('¥' + metric_text(min(row['amount'], self.review.share)))
+        if (row.get('spent') is not None and row.get('tracking_id') and self.review.identity_current
+                and self.review.fees_current and row.get('complete') is True and not row.get('spent_is_lower_bound')):
+            with localcontext() as ctx:
+                ctx.prec = 55
+                remaining = min(row['amount'], self.review.share) - row['spent']
+            if remaining < 0:
+                self.remaining_title.set('已超出额度')
+                self.balance_value.configure(style='Workspace.Over.TLabel')
+            self.remaining.set('¥' + metric_text(remaining.copy_abs()))
         self.details.state(['!disabled'])
 
     def open_evidence(self):

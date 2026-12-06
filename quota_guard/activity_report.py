@@ -1,10 +1,20 @@
 """A read-only ledger event timeline. All status facts come from recorded events."""
+from datetime import datetime, timedelta
 import json
 import tkinter as tk
 from tkinter import ttk
 
 from .core import DataStore, GuardError
 from .window_layout import watch_writes
+
+
+def has_explicit_utc8(stamp):
+    if not isinstance(stamp, str) or not stamp.endswith("+08:00"):
+        return False
+    try:
+        return datetime.fromisoformat(stamp).utcoffset() == timedelta(hours=8)
+    except ValueError:
+        return False
 
 
 ACTION_LABELS = {
@@ -245,6 +255,8 @@ class ActivityReportFrame(ttk.Frame):
         records.update({str(e["id"]): e for e in events})
         self._unresolved = {str(e["id"]) for e in unresolved}
         self._events = records
+        self._common_utc8 = bool(records) and all(has_explicit_utc8(e.get("created")) for e in records.values())
+        self.tree.heading("when", text="记录时间（UTC+8）" if self._common_utc8 else "记录时间")
         self._render(selection=selection)
 
     @property
@@ -282,7 +294,11 @@ class ActivityReportFrame(ttk.Frame):
             if query and not any(query in str(field).casefold() for field in searchable):
                 continue
             order.append(iid)
-            stamp = str(event.get("created") or "").replace("T", " ", 1)
+            stamp = str(event.get("created") or "")
+            if self._common_utc8:
+                stamp = stamp.removesuffix("+08:00")
+            if stamp[10:11] == "T":
+                stamp = stamp[:10] + " " + stamp[11:]
             self.tree.insert("", "end", iid=iid, values=(
                 stamp, event.get("name") or "账本", title), tags=("unknown",) if iid in self._unresolved else ())
         self.record_count.set(f"显示 {len(order)} / {len(self._events)} 条　·　待核实 {len(self._unresolved)} 条")
