@@ -22,7 +22,8 @@ from uuid import UUID, uuid4
 from .core import GuardError
 
 
-SCHEMA = 3
+SCHEMA = 4
+VERIFIED_TARGETS = 'verified-targets'
 DATABASE = 'responsibility.sqlite3'
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 _HEX64 = re.compile(r'[0-9a-f]{64}')
@@ -87,6 +88,12 @@ class Receipt:
 
 def _matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def validate_account_scope(scope):
+    if scope is not None and scope != VERIFIED_TARGETS and not _matches(_HEX64, scope):
+        raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
+    return scope
 
 
 def validate_receipt(value):
@@ -289,7 +296,7 @@ class ResponsibilityRegistry:
         except (OSError, ValueError, UnicodeError):
             raise RegistryError() from None
         if (not isinstance(value, dict) or set(value) != {'schema', 'epoch', 'revision'}
-                or type(value['schema']) is not int or value['schema'] not in (1, 2, SCHEMA)
+                or type(value['schema']) is not int or value['schema'] not in (1, 2, 3, SCHEMA)
                 or not _matches(_HEX32, value['epoch'])
                 or type(value['revision']) is not int or not 0 <= value['revision'] < 2**63):
             raise RegistryError()
@@ -361,6 +368,7 @@ class ResponsibilityRegistry:
                 db.execute('CREATE TABLE active_slot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL UNIQUE REFERENCES obligations(generation))')
                 self._create_recovery_table(db)
                 self._create_membership_table(db)
+                self._create_target_slots(db)
                 db.execute('INSERT INTO metadata VALUES(1,?,?,?,?,?,?)',
                            (SCHEMA, epoch, 0, 0, 'initializing', json.dumps(sorted(expected_ledger_ids))))
                 if plan is not None:
@@ -375,6 +383,11 @@ class ResponsibilityRegistry:
         except (OSError, sqlite3.Error):
             raise RegistryError() from None
         return self.snapshot()
+
+    @staticmethod
+    def _create_target_slots(db):
+        # Older singletons remain in active_slot until the original operation settles.
+        db.execute('CREATE TABLE target_slots (generation INTEGER PRIMARY KEY REFERENCES obligations(generation), account_scope TEXT NOT NULL, target_hash TEXT NOT NULL, UNIQUE(account_scope,target_hash))')
 
     @staticmethod
     def _create_recovery_table(db):
@@ -437,7 +450,7 @@ class ResponsibilityRegistry:
     def _validated(self, db, *, allow_v1=False):
         anchor = self._read_anchor()
         schema = db.execute('PRAGMA user_version').fetchone()[0]
-        if schema not in (1, 2, SCHEMA) or anchor['schema'] != schema:
+        if schema not in (1, 2, 3, SCHEMA) or anchor['schema'] != schema:
             raise RegistryError()
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         expected_tables = {'metadata', 'ledgers', 'obligations', 'active_slot'}
@@ -445,6 +458,8 @@ class ResponsibilityRegistry:
             expected_tables.add('obligation_recovery')
         if schema >= 3:
             expected_tables.add('membership_plan')
+        if schema >= 4:
+            expected_tables.add('target_slots')
         if tables != expected_tables:
             raise RegistryError()
         if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
@@ -469,7 +484,23 @@ class ResponsibilityRegistry:
         if any(row['singleton'] != 1 or row['phase'] == 'settled' or row['origin'] != 'claim' for row in slots):
             raise RegistryError()
         open_claims = db.execute("SELECT generation FROM obligations WHERE origin='claim' AND phase!='settled'").fetchall()
-        if len(open_claims) != len(slots) or len(slots) > 1:
+        scoped = []
+        if schema >= 4:
+            scoped = db.execute('SELECT s.*,o.origin,o.phase,o.target_hash AS expected_hash '
+                                'FROM target_slots s JOIN obligations o USING(generation)').fetchall()
+            if any(not validate_account_scope(row['account_scope']) or row['phase'] == 'settled'
+                   or row['origin'] != 'claim' or row['target_hash'] != row['expected_hash'] for row in scoped):
+                raise RegistryError()
+            if scoped and (slots or db.execute("SELECT 1 FROM obligations WHERE origin='migration' AND phase!='settled'").fetchone()):
+                raise RegistryError()
+            owners = {}
+            for row in scoped:
+                scopes = owners.setdefault(row['target_hash'], set())
+                scope = row['account_scope']
+                if scope in scopes or VERIFIED_TARGETS in scopes or scope == VERIFIED_TARGETS and scopes:
+                    raise RegistryError()
+                scopes.add(scope)
+        if len(open_claims) != len(slots) + len(scoped) or len(slots) > 1:
             raise RegistryError()
         if db.execute('SELECT coalesce(max(generation),0) FROM obligations').fetchone()[0] != meta['generation']:
             raise RegistryError()
@@ -494,17 +525,18 @@ class ResponsibilityRegistry:
             fields = [row['name'] for row in db.execute('PRAGMA table_info(obligation_recovery)')]
             if fields != ['generation', 'prior_checkpoint', 'recovery_id']:
                 raise RegistryError()
-            contexts = db.execute('SELECT r.*,o.ledger_id,o.phase,o.origin,o.resolution FROM obligation_recovery r JOIN obligations o USING(generation)').fetchall()
+            contexts = db.execute('SELECT r.*,o.ledger_id,o.phase,o.origin,o.resolution FROM obligation_recovery r JOIN obligations o USING(generation) ORDER BY generation').fetchall()
             count = db.execute('SELECT count(*) FROM obligations').fetchone()[0]
             if len(contexts) != count or db.execute('SELECT count(*) FROM obligation_recovery').fetchone()[0] != count:
                 raise RegistryError()
+            latest = {}
             for row in contexts:
                 prior = row['prior_checkpoint']
                 if prior is not None:
-                    expected_prior = db.execute('SELECT coalesce(max(generation),0) FROM obligations WHERE ledger_id=? AND generation<?',
-                                                (row['ledger_id'], row['generation'])).fetchone()[0]
+                    expected_prior = latest.get(row['ledger_id'], 0)
                     if type(prior) is not int or prior != expected_prior:
                         raise RegistryError()
+                latest[row['ledger_id']] = row['generation']
                 if row['recovery_id'] is not None and (
                         not _matches(_HEX32, row['recovery_id']) or row['origin'] != 'claim'
                         or row['phase'] not in ('declared', 'settled')
@@ -536,7 +568,11 @@ class ResponsibilityRegistry:
             meta, anchor = self._validated(db, allow_v1=allow_v1)
             yield db, meta
             if write and db.total_changes:
-                revision = meta['revision'] + 1
+                # An in-progress schema-3 membership plan references this
+                # revision. Its original plan survives the schema-only upgrade.
+                pending_upgrade = (allow_v1 and meta['schema'] == 3 and meta['phase'] == 'initializing'
+                                   and self._membership(db) is not None)
+                revision = meta['revision'] + (not pending_upgrade)
                 db.execute('UPDATE metadata SET revision=? WHERE singleton=1', (revision,))
                 # Anchor first means commit failure leaves mismatch, never a
                 # falsely idle old database. No automatic rollback/repair.
@@ -570,7 +606,9 @@ class ResponsibilityRegistry:
             if meta['schema'] == 1:
                 self._create_recovery_table(db)
                 db.execute('INSERT INTO obligation_recovery SELECT generation,NULL,NULL FROM obligations')
-            self._create_membership_table(db)
+            if meta['schema'] < 3:
+                self._create_membership_table(db)
+            self._create_target_slots(db)
             db.execute('UPDATE metadata SET schema=? WHERE singleton=1', (SCHEMA,))
             db.execute(f'PRAGMA user_version={SCHEMA}')
             return True
@@ -680,7 +718,8 @@ class ResponsibilityRegistry:
         raise RegistryError('REGISTRY_PLAN_REQUIRED')
 
     def _new_obligation(self, ledger_id, operation_id, target_hash, expected_checkpoint, *, migration,
-                        allow_declared_recovery=True):
+                        allow_declared_recovery=True, account_scope=None):
+        validate_account_scope(account_scope)
         if type(expected_checkpoint) is not int or expected_checkpoint < 0:
             raise RegistryError('REGISTRY_LEDGER_MISMATCH')
         with self._transaction(write=True) as (db, meta):
@@ -702,8 +741,13 @@ class ResponsibilityRegistry:
                         and previous['ledger_id'] == ledger_id and previous['target_hash'] == target_hash):
                     return Receipt(meta['epoch'], ledger_id, operation_id, target_hash, previous['generation'])
                 raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
-            if not migration and db.execute("SELECT 1 FROM obligations WHERE phase!='settled' LIMIT 1").fetchone():
-                raise RegistryError('REGISTRY_OCCUPIED')
+            if not migration:
+                occupied = db.execute("SELECT 1 FROM obligations o LEFT JOIN target_slots s USING(generation) "
+                    "WHERE o.phase!='settled' AND (s.account_scope IS NULL OR ? IS NULL OR "
+                    "(s.target_hash=? AND (s.account_scope=? OR s.account_scope=? OR ?=?))) LIMIT 1",
+                    (account_scope, target_hash, account_scope, VERIFIED_TARGETS, account_scope, VERIFIED_TARGETS))
+                if occupied.fetchone():
+                    raise RegistryError('REGISTRY_OCCUPIED')
             generation = meta['generation'] + 1
             phase, origin = ('possible_send', 'migration') if migration else ('declared', 'claim')
             db.execute('INSERT INTO obligations VALUES(?,?,?,?,?,?,NULL)',
@@ -711,20 +755,24 @@ class ResponsibilityRegistry:
             db.execute('INSERT INTO obligation_recovery VALUES(?,?,NULL)',
                        (generation, expected_checkpoint if allow_declared_recovery else None))
             if not migration:
-                db.execute('INSERT INTO active_slot VALUES(1,?)', (generation,))
+                if account_scope is None:
+                    db.execute('INSERT INTO active_slot VALUES(1,?)', (generation,))
+                else:
+                    db.execute('INSERT INTO target_slots VALUES(?,?,?)', (generation, account_scope, target_hash))
             db.execute('UPDATE metadata SET generation=? WHERE singleton=1', (generation,))
             db.execute('UPDATE ledgers SET checkpoint=? WHERE ledger_id=?', (generation, ledger_id))
             return Receipt(meta['epoch'], ledger_id, operation_id, target_hash, generation)
 
     def claim(self, ledger_id, operation_id, target_hash, *, expected_checkpoint,
-              allow_declared_recovery=True):
-        if type(allow_declared_recovery) is not bool:
+              allow_declared_recovery=True, account_scope=None):
+        if type(allow_declared_recovery) is not bool or (not allow_declared_recovery and account_scope is not None):
             raise RegistryError('REGISTRY_TRANSITION_REJECTED')
         # A legacy manual-page handoff may allow the user to delete outside our
         # permit path. Its unknown predecessor context deliberately disables
         # the never-authorized recovery shortcut from the moment of claim.
         return self._new_obligation(ledger_id, operation_id, target_hash, expected_checkpoint,
-                                    migration=False, allow_declared_recovery=allow_declared_recovery)
+                                    migration=False, allow_declared_recovery=allow_declared_recovery,
+                                    account_scope=account_scope)
 
     def register_unresolved(self, ledger_id, operation_id, target_hash, *, expected_checkpoint):
         raise RegistryError('REGISTRY_PLAN_REQUIRED')
@@ -737,7 +785,7 @@ class ResponsibilityRegistry:
             raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
         return receipt, row
 
-    def mark_possible_send(self, receipt, *, before_mark=None):
+    def mark_possible_send(self, receipt, *, before_mark=None, require_new=False):
         with self._transaction(write=True) as (db, meta):
             receipt, row = self._matching(db, meta, receipt)
             recovery = self._recovery(db, receipt)
@@ -750,6 +798,8 @@ class ResponsibilityRegistry:
                 if before_mark is not None:
                     before_mark()
                 db.execute("UPDATE obligations SET phase='possible_send' WHERE generation=?", (receipt.generation,))
+            elif require_new:
+                raise RegistryError('REGISTRY_TRANSITION_REJECTED')
             return receipt
 
     def release(self, receipt, *, resolution='absent_verified'):
@@ -766,6 +816,7 @@ class ResponsibilityRegistry:
             db.execute("UPDATE obligations SET phase='settled',resolution=? WHERE generation=?",
                        (resolution, receipt.generation))
             db.execute('DELETE FROM active_slot WHERE generation=?', (receipt.generation,))
+            db.execute('DELETE FROM target_slots WHERE generation=?', (receipt.generation,))
             return True
 
     @staticmethod
@@ -787,9 +838,7 @@ class ResponsibilityRegistry:
         """Durably deny promotion while retaining the original occupied slot."""
         with self._transaction(write=True) as (db, meta):
             receipt, row = self._matching(db, meta, receipt)
-            slot = db.execute('SELECT generation FROM active_slot WHERE singleton=1').fetchone()
-            if (row['origin'] != 'claim' or row['phase'] != 'declared'
-                    or slot is None or slot['generation'] != receipt.generation):
+            if row['origin'] != 'claim' or row['phase'] != 'declared':
                 raise RegistryError('REGISTRY_TRANSITION_REJECTED')
             recovery = self._recovery(db, receipt)
             recovery_id = recovery['recovery_id'] or uuid4().hex
@@ -819,12 +868,12 @@ class ResponsibilityRegistry:
                 raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
             if row['phase'] == 'settled' and row['resolution'] == 'not_submitted':
                 return False
-            slot = db.execute('SELECT generation FROM active_slot WHERE singleton=1').fetchone()
-            if row['phase'] != 'declared' or slot is None or slot['generation'] != receipt.generation:
+            if row['phase'] != 'declared':
                 raise RegistryError('REGISTRY_TRANSITION_REJECTED')
             db.execute("UPDATE obligations SET phase='settled',resolution='not_submitted' WHERE generation=?",
                        (receipt.generation,))
             db.execute('DELETE FROM active_slot WHERE generation=?', (receipt.generation,))
+            db.execute('DELETE FROM target_slots WHERE generation=?', (receipt.generation,))
             return True
 
     def receipt_for(self, ledger_id, operation_id):
@@ -839,9 +888,11 @@ class ResponsibilityRegistry:
         return [{'receipt': Receipt(meta['epoch'], row['ledger_id'], row['operation_id'], row['target_hash'],
                                     row['generation']).to_dict(),
                  'phase': row['phase'], 'origin': row['origin'], 'ledger_path': row['path'],
+                 'account_scope': row['account_scope'],
                  'recovery': self._recovery(db, Receipt(meta['epoch'], row['ledger_id'], row['operation_id'],
                                                        row['target_hash'], row['generation']))}
-                for row in db.execute("SELECT o.*,l.path FROM obligations o JOIN ledgers l USING(ledger_id) WHERE o.phase!='settled' ORDER BY generation")]
+                for row in db.execute("SELECT o.*,l.path,s.account_scope FROM obligations o JOIN ledgers l USING(ledger_id) "
+                                      "LEFT JOIN target_slots s USING(generation) WHERE o.phase!='settled' ORDER BY generation")]
 
     def open_obligations(self):
         with self._transaction() as (db, meta):

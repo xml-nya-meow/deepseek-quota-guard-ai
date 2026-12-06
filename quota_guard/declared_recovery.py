@@ -59,7 +59,7 @@ def _digest(records):
                              separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def mark_local_send_boundary(store, receipt):
+def mark_local_send_boundary(store, receipt, *, expected_checkpoint=None):
     """Called inside registry's exclusive promotion transaction, before mark.
 
     Persist before the shared phase changes. A paired registry/anchor rollback
@@ -73,8 +73,9 @@ def mark_local_send_boundary(store, receipt):
         reject_closed_operation(db, receipt.operation_id)
         anchor = _json_row(db, ANCHOR_KEY)
         records = _records(store, db, receipt)
-        if (not anchor or anchor.get('epoch') != receipt.epoch
-                or anchor.get('checkpoint') != receipt.generation
+        checkpoint = receipt.generation if expected_checkpoint is None else expected_checkpoint
+        if (not anchor or anchor.get('epoch') != receipt.epoch or type(checkpoint) is not int
+                or checkpoint < receipt.generation or anchor.get('checkpoint') != checkpoint
                 or not records or records[-1]['status'] != 'requested'
                 or _json_row(db, SEND_PREFIX + receipt.operation_id) is not None):
             raise RegistryError('REGISTRY_TRANSITION_REJECTED')
@@ -106,15 +107,16 @@ def _validated_state(store, db, fence):
         if (set(old) != {'schema', 'receipt', 'recovery_id', 'prior_checkpoint',
                          'checkpoint_before', 'checkpoint_after', 'origin', 'history_digest'}
                 or old['schema'] != 1 or any(old.get(k) != fence[k] for k in fence)
-                or anchor['checkpoint'] != receipt.generation
-                or old['checkpoint_after'] != receipt.generation):
+                or type(old['checkpoint_after']) is not int
+                or not receipt.generation <= old['checkpoint_after'] <= anchor['checkpoint']):
             raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
         if old['origin'] == 'claim_without_action':
             valid = (not records and old['checkpoint_before'] == prior
+                     and old['checkpoint_after'] == receipt.generation
                      and old['history_digest'] == _digest([]))
         else:
             valid = (old['origin'] == 'recorded_intent' and len(records) >= 2
-                     and old['checkpoint_before'] == receipt.generation
+                     and old['checkpoint_before'] == old['checkpoint_after']
                      and records[-1]['status'] == 'cancelled'
                      and records[-1].get('responsibility_recovery_id') == fence['recovery_id']
                      and _digest(records[:-1]) == old['history_digest'])
@@ -127,7 +129,7 @@ def _validated_state(store, db, fence):
     if not records:
         if anchor['checkpoint'] != prior:
             raise RegistryError('REGISTRY_LEDGER_MISMATCH')
-    elif (anchor['checkpoint'] != receipt.generation
+    elif (anchor['checkpoint'] < receipt.generation
           or records[0]['status'] != 'pending'
           or any(a['status'] not in {'pending', 'requested', 'prepared', 'failed', 'unknown',
                      'unknown_result', 'cancelled', 'not_submitted', 'present_verified',
@@ -156,7 +158,7 @@ def recover_local_declared(store, fence):
         receipt, anchor, records, audit = _validated_state(store, db, fence)
         if audit is None:
             audit = {'schema': 1, **fence, 'checkpoint_before': anchor['checkpoint'],
-                     'checkpoint_after': receipt.generation,
+                     'checkpoint_after': max(receipt.generation, anchor['checkpoint']),
                      'origin': 'recorded_intent' if records else 'claim_without_action',
                      'history_digest': _digest(records)}
             if records:
@@ -165,7 +167,7 @@ def recover_local_declared(store, fence):
                     detail='共享责任仍在提交前阶段，原操作已持久隔离；未签发删除许可。保留原提交意图，取消本次操作。')
                 store._event(db, 'action', payload)
             db.execute('UPDATE meta SET value=? WHERE key=?',
-                       (json.dumps({**anchor, 'checkpoint': receipt.generation}), ANCHOR_KEY))
+                       (json.dumps({**anchor, 'checkpoint': audit['checkpoint_after']}), ANCHOR_KEY))
             db.execute('INSERT INTO meta VALUES (?,?)',
                        (TOMBSTONE_PREFIX + receipt.operation_id, json.dumps(audit)))
             store._event(db, 'responsibility_recovery', audit)

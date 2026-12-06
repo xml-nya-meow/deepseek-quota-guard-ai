@@ -311,6 +311,7 @@ class DeclaredRecoveryTests(unittest.TestCase):
         self.assertTrue(self.gate.registry.db_path.resolve().is_relative_to(self.folder))
         with closing(sqlite3.connect(self.gate.registry.db_path)) as db:
             with db:
+                db.execute('DROP TABLE target_slots')
                 db.execute('DROP TABLE obligation_recovery')
                 db.execute('DROP TABLE membership_plan')
                 db.execute('UPDATE metadata SET schema=1')

@@ -255,15 +255,26 @@ class ResponsibilityWorkflowTests(unittest.TestCase):
                 driver.close(fixture_cleanup=True)
         self.temporary.cleanup()
 
-    def open(self, which, *, keys=None, outcome='unknown', prepare=True, folder=None):
+    def open(self, which, *, keys=None, outcome='unknown', prepare=True, folder=None, legacy=False):
         driver = OfflineResponsibilityApp(folder or self.base / which, self.directory,
             self.keys if keys is None else keys, self.targets[0 if which == 'X' else 1],
             self.account, outcome=outcome, prepare=prepare)
         self.drivers.append(driver)
+        if legacy:
+            # Older clients declared responsibilities for the entire registry.
+            # Reproduce their call signature while retaining the real transactions.
+            gate = driver.app.responsibility_gate
+            claim = gate.claim
+            def legacy_claim(store, operation_id, tracking_id, **options):
+                options.pop('account_scope', None)
+                return claim(store, operation_id, tracking_id, **options)
+            producer = patch.object(gate, 'claim', side_effect=legacy_claim)
+            producer.start()
+            self.addCleanup(producer.stop)
         return driver
 
-    def create_unknown(self):
-        owner = self.open('X')
+    def create_unknown(self, *, legacy=True):
+        owner = self.open('X', legacy=legacy)
         owner.launch('automatic')
         owner.finish_or_block()
         self.assertEqual(owner.browser.sends, 1)
@@ -316,6 +327,24 @@ class ResponsibilityWorkflowTests(unittest.TestCase):
     def test_forced_other_ledger_blocks_after_owner_exit_then_resumes_after_original_absence(self):
         self.cross_ledger('force')
 
+    def test_scoped_unknown_does_not_hold_a_different_target_in_another_ledger(self):
+        original = self.create_unknown(legacy=False)
+        other = self.open('Y', outcome='success')
+        other.launch('automatic')
+        other.finish_or_block()
+        self.assertEqual(other.browser.sends, 1)
+        self.assertEqual(other.browser.consumptions, 1)
+        self.assertEqual(other.app.store.latest_action(self.targets[1]), 'absent_verified')
+        other.close()
+        pending = ResponsibilityRegistry(self.directory).open_obligations()
+        self.assertEqual([row['receipt']['operation_id'] for row in pending], [original['operation_id']])
+        recovered = self.open('X', keys=[self.keys[2]])
+        recovered.verify()
+        self.assertEqual(recovered.browser.sends, 0)
+        self.assertEqual(recovered.app.store.latest_action(self.targets[0]), 'absent_verified')
+        self.assertEqual(ResponsibilityRegistry(self.directory).open_obligations(), [])
+        recovered.close()
+
     def test_present_observation_does_not_release_shared_original_responsibility(self):
         original = self.create_unknown()
         recovered = self.open('X')
@@ -328,7 +357,7 @@ class ResponsibilityWorkflowTests(unittest.TestCase):
         self.assert_y_blocked('force')
 
     def test_pending_event_transaction_failure_leaves_shared_barrier_without_submission(self):
-        owner = self.open('X')
+        owner = self.open('X', legacy=True)
         original_event = owner.app.store._event
         def fail_pending(db, kind, payload, *args, **kwargs):
             if kind == 'action' and payload.get('status') == 'pending':
@@ -350,7 +379,7 @@ class ResponsibilityWorkflowTests(unittest.TestCase):
         self.export_cut('requested')
 
     def export_cut(self, phase):
-        owner = self.open('X', prepare=False)
+        owner = self.open('X', prepare=False, legacy=True)
         real_export = owner.app.store.export_logs
         def fail_export():
             current = owner.app.store.latest_action_record(self.targets[0])

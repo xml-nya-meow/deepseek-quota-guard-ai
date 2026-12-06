@@ -117,6 +117,22 @@ class ResponsibilityRegistryMembershipTests(unittest.TestCase):
         self.assertEqual(len(writes), 2)
         self.assertEqual(self.registry.snapshot()['phase'], 'ready')
 
+    def test_v3_pending_plan_survives_schema_only_upgrade_then_finishes(self):
+        self.initialize()
+        before = self.registry.membership_plan()
+        with closing(sqlite3.connect(self.registry.db_path)) as db, db:
+            db.execute('DROP TABLE target_slots')
+            db.execute('PRAGMA user_version=3')
+            db.execute('UPDATE metadata SET schema=3')
+        anchor = json.loads(self.registry.anchor_path.read_text(encoding='utf-8'))
+        anchor['schema'] = 3
+        self.registry.anchor_path.write_text(json.dumps(anchor), encoding='utf-8')
+        self.assertTrue(self.registry.upgrade_schema())
+        self.assertEqual(self.registry.membership_plan(), before)
+        callbacks, writes = self.callbacks()
+        self.assertTrue(self.registry.execute_membership_plan(self.plan['plan_id'], **callbacks))
+        self.assertEqual(len(writes), 2)
+
     def test_partial_local_apply_rolls_shared_rows_back_then_resumes_same_plan(self):
         self.initialize()
         before = self.registry.snapshot()
@@ -294,6 +310,7 @@ class ResponsibilityRegistryMembershipTests(unittest.TestCase):
         receipt = self.registry.claim(self.ids[0], uuid4().hex, TARGET, expected_checkpoint=0)
         fence = self.registry.freeze_declared(receipt)
         with closing(sqlite3.connect(self.registry.db_path)) as db, db:
+            db.execute('DROP TABLE target_slots')
             db.execute('DROP TABLE membership_plan')
             db.execute('UPDATE metadata SET schema=2')
             db.execute('PRAGMA user_version=2')

@@ -64,6 +64,7 @@ class ResponsibilityRegistryRecoveryTests(unittest.TestCase):
         # added table and versions here creates a synthetic old-format pair;
         # production upgrade never removes data or manufactures old evidence.
         with closing(sqlite3.connect(self.registry.db_path)) as db, db:
+            db.execute('DROP TABLE target_slots')
             db.execute('DROP TABLE membership_plan')
             db.execute('DROP TABLE obligation_recovery')
             db.execute('UPDATE metadata SET schema=1')
@@ -211,7 +212,7 @@ class ResponsibilityRegistryRecoveryTests(unittest.TestCase):
         self.assertEqual(self.pair(), original)
         self.assertTrue(reopened.upgrade_v1())
         after = reopened.snapshot()
-        self.assertEqual(after['schema'], 3)
+        self.assertEqual(after['schema'], 4)
         for field in ('epoch', 'generation', 'phase', 'ledgers'):
             self.assertEqual(after[field], before[field])
         self.assertEqual(reopened.receipt_for(old.ledger_id, old.operation_id), old)
@@ -272,7 +273,7 @@ class ResponsibilityRegistryRecoveryTests(unittest.TestCase):
                 self.registry.upgrade_v1()
         with closing(sqlite3.connect(self.registry.db_path)) as db:
             self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
-        self.assertEqual(json.loads(self.registry.anchor_path.read_text(encoding='utf-8'))['schema'], 3)
+        self.assertEqual(json.loads(self.registry.anchor_path.read_text(encoding='utf-8'))['schema'], 4)
         before = self.pair()
         for action in (self.registry.snapshot, self.registry.upgrade_v1):
             with self.assertRaises(RegistryError) as caught:

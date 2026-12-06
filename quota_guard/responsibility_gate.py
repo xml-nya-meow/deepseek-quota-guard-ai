@@ -9,7 +9,9 @@ import json
 from pathlib import Path
 
 from .core import DataStore, GuardError
-from .responsibility_registry import ResponsibilityRegistry, RegistryError, validate_receipt
+from .responsibility_registry import (
+    ResponsibilityRegistry, RegistryError, VERIFIED_TARGETS, validate_account_scope, validate_receipt,
+)
 
 ANCHOR_KEY = 'responsibility_anchor_v1'
 
@@ -170,9 +172,9 @@ class ResponsibilityGate:
 
     def _check_members(self):
         """Do not trust an idle registry after losing/replacing a member ledger."""
-        open_receipts = {a['receipt']['operation_id']: a['receipt']
-                         for a in self.registry.open_obligations()}
-        members = self.registry.registered_ledgers()
+        state = self.registry.snapshot()
+        open_receipts = {a['receipt']['operation_id']: a['receipt'] for a in state['open_obligations']}
+        members = state['ledgers']
         roster = _roster_hash(members)
         for member in members:
             store = DataStore(member['path'])
@@ -183,37 +185,74 @@ class ResponsibilityGate:
                 raise RegistryError('REGISTRY_LEDGER_MISMATCH')
             self.registry.check_ledger(member['ledger_id'], store.folder,
                                        epoch=anchor['epoch'], checkpoint=anchor['checkpoint'])
+            unresolved = store.unresolved_actions()
             inherited = any(a.get('responsibility', {}).get('ledger_id') not in {None, member['ledger_id']}
-                            for a in store.unresolved_actions())
+                            for a in unresolved)
             if inherited and not self._trusted_successor(store, members):
                 raise RegistryError('REGISTRY_LEDGER_MISMATCH')
-            for action in store.unresolved_actions():
+            for action in (store.unresolved_actions() if inherited else unresolved):
                 if action.get('read_only'):
                     continue
                 # A successor must not turn an inherited operation into its own.
                 owner = action.get('responsibility', {}).get('ledger_id', member['ledger_id'])
-                receipt = self.registry.receipt_for(owner, action.get('operation_id'))
-                if (receipt is None or receipt.target_hash != target_hash(action['tracking_id'])
-                        or open_receipts.get(action.get('operation_id')) != receipt.to_dict()):
+                receipt = open_receipts.get(action.get('operation_id'))
+                if (receipt is None or receipt['ledger_id'] != owner or receipt['target_hash'] != target_hash(action['tracking_id'])
+                        or action.get('responsibility', receipt) != receipt):
                     raise GuardError('发现尚未登记的旧操作责任；共享范围暂停新写，请保留原账本核查。')
+            scoped = [a for a in state['open_obligations']
+                      if a['account_scope'] is not None and a['receipt']['ledger_id'] == member['ledger_id']]
+            if scoped:
+                # Each active claim needs its own persisted owner-side evidence,
+                # even when a newer claim already advanced this ledger's anchor.
+                from .declared_recovery import SEND_PREFIX, _json_row
+                with store._connect() as db:
+                    records = {a.get('operation_id'): a for a in store._action_history(db)}
+                    for obligation in scoped:
+                        receipt = obligation['receipt']
+                        operation = receipt['operation_id']
+                        local = records.get(operation)
+                        if (local is None or local.get('responsibility') != receipt or local.get('inherited_from_period')
+                                or local.get('read_only') or target_hash(local['tracking_id']) != receipt['target_hash']):
+                            raise RegistryError('REGISTRY_LEDGER_MISMATCH')
+                        witness = _json_row(db, SEND_PREFIX + operation)
+                        expected = {'schema': 1, 'receipt': receipt} if obligation['phase'] == 'possible_send' else None
+                        if witness != expected:
+                            raise RegistryError('REGISTRY_LEDGER_MISMATCH')
 
     def check(self, store):
+        self.check_available(store, account_scope=None)
+
+    def check_available(self, store, *, account_scope):
+        """Validate all registered ledgers and return the occupied target digests.
+
+        Old or manually handed-off responsibilities still fence the entire scope.
+        VERIFIED_TARGETS overlaps equal full IDs across every account identity.
+        """
+        validate_account_scope(account_scope)
         state = self.registry.snapshot()
         if state['phase'] != 'ready':
             self._resume_membership(store, state)
         self._check_members()
         self._enroll(store)
         obligations = self.registry.open_obligations()
-        if obligations:
-            origin = obligations[0]
-            raise GuardError('共享范围仍有待核实操作，自动和强制删除均已暂停。请打开原账本并核实：'
-                             + origin['ledger_path'] + '；操作 ' + origin['receipt']['operation_id'])
+        blocked = set()
+        for obligation in obligations:
+            scope = obligation['account_scope']
+            if scope is None or account_scope is None:
+                raise GuardError('共享范围仍有待核实操作，自动和强制删除均已暂停。请打开原账本并核实：'
+                                 + obligation['ledger_path'] + '；操作 ' + obligation['receipt']['operation_id'])
+            if account_scope == VERIFIED_TARGETS or scope in (VERIFIED_TARGETS, account_scope):
+                blocked.add(obligation['receipt']['target_hash'])
+        return frozenset(blocked)
 
-    def claim(self, store, operation_id, tracking_id, *, allow_declared_recovery=True):
-        self.check(store)
+    def claim(self, store, operation_id, tracking_id, *, allow_declared_recovery=True, account_scope=None):
+        if not allow_declared_recovery and account_scope is not None:
+            raise RegistryError('REGISTRY_TRANSITION_REJECTED')
+        if target_hash(tracking_id) in self.check_available(store, account_scope=account_scope):
+            raise RegistryError('REGISTRY_OCCUPIED')
         return self.registry.claim(ledger_id(store), operation_id, target_hash(tracking_id),
                                    expected_checkpoint=ledger_anchor(store)['checkpoint'],
-                                   allow_declared_recovery=allow_declared_recovery)
+                                   allow_declared_recovery=allow_declared_recovery, account_scope=account_scope)
 
     def possible_send(self, store, receipt, *, write_requested, context_valid=lambda: True):
         receipt = validate_receipt(receipt)
@@ -238,8 +277,8 @@ class ResponsibilityGate:
                 or target_hash(records[-1]['tracking_id']) != receipt.target_hash):
             raise RegistryError('REGISTRY_RECEIPT_MISMATCH')
         from .declared_recovery import mark_local_send_boundary
-        self.registry.mark_possible_send(receipt,
-            before_mark=lambda: mark_local_send_boundary(store, receipt))
+        self.registry.mark_possible_send(receipt, require_new=True,
+            before_mark=lambda: mark_local_send_boundary(store, receipt, expected_checkpoint=anchor['checkpoint']))
         return True
 
     def settle(self, store, receipt):
@@ -285,9 +324,10 @@ class ResponsibilityGate:
             anchor = ledger_anchor(current)
             allowed = {member['checkpoint']}
             if member['ledger_id'] == receipt.ledger_id:
-                if member['checkpoint'] != receipt.generation:
+                if member['checkpoint'] < receipt.generation:
                     raise RegistryError('REGISTRY_LEDGER_MISMATCH')
-                allowed.add(context['prior_checkpoint'])
+                if member['checkpoint'] == receipt.generation:
+                    allowed.add(context['prior_checkpoint'])
             if (ledger_id(current) != member['ledger_id'] or not anchor
                     or anchor['epoch'] != receipt.epoch or anchor['roster_hash'] != roster
                     or anchor['checkpoint'] not in allowed):
@@ -309,7 +349,7 @@ class ResponsibilityGate:
         identity = ledger_id(store)
         requested = None if receipt is None else validate_receipt(receipt).to_dict()
         recovered = 0
-        for obligation in self.registry.open_obligations():
+        for obligation in reversed(self.registry.open_obligations()):
             current = validate_receipt(obligation['receipt'])
             if current.ledger_id != identity or requested is not None and current.to_dict() != requested:
                 continue
@@ -347,7 +387,9 @@ class ResponsibilityGate:
         self._resume_membership(store, state)
         identity = ledger_id(store)
         recovered = 0
-        for obligation in self.registry.open_obligations():
+        # The latest claim may have crashed between its registry and local
+        # commits. Repair that predecessor gap before examining older claims.
+        for obligation in reversed(self.registry.open_obligations()):
             receipt = validate_receipt(obligation['receipt'])
             if receipt.ledger_id == identity:
                 records = [a for a in action_history(store) if a.get('operation_id') == receipt.operation_id]
