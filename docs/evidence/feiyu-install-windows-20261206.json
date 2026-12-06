@@ -1,0 +1,102 @@
+{
+  "version": "0.2.0a3.dev12",
+  "build_commit": "c38cd7f65bd95b27877aa09be16bf7e5421daf9a",
+  "build_id": "code-sha256-5d21579f39b28ffcf043f9f96568ff60f85d53d807b10662717bec94c78374cd",
+  "passed": true,
+  "real_platform": "not_performed",
+  "artifacts": {
+    "setup": {
+      "file": "DeepSeekQuotaGuardAI-0.2.0a3.dev12-Windows-x64-Setup.exe",
+      "bytes": 3234727621,
+      "sha256": "50569b24d450ffd7c0e9bcfba94b3c95b2ab2ca72a38277a2ff9c085534313b1"
+    },
+    "zip": {
+      "file": "DeepSeekQuotaGuardAI-0.2.0a3.dev12-Windows-x64.zip",
+      "bytes": 3234259653,
+      "sha256": "edc51b4b93cb330e071286fe69b2cce095923007a00d957120134a18ce7b8b0d"
+    },
+    "app": {
+      "file": "DeepSeekQuotaGuardAI.exe",
+      "sha256": "500d5652fbfaa8f44a60a5c5163df623dc862ea0439794cbbabab4c7e6572207"
+    }
+  },
+  "zip_verification": {
+    "stage": "complete",
+    "file_count": 1564,
+    "source_bytes": 3698604997,
+    "browser_files_compared": 314,
+    "all_files_sha256": "bded88bd76e53add44f81ea14160e1caa0a55e4be17cb9064b64b6b42ab7b32b"
+  },
+  "fresh_install": {
+    "passed": true,
+    "initial_install_launched": "DeepSeek 额度管理 · 4B 网页操作 0.2.0a3.dev12 · 试用版",
+    "browser_started": true,
+    "model_ran": true,
+    "chromium_resource_path_utf16_units": 291,
+    "windows_icon_sizes": {
+      "application": [
+        16,
+        20,
+        24,
+        32,
+        40,
+        48,
+        64,
+        96,
+        128,
+        256
+      ],
+      "installer": [
+        16,
+        20,
+        24,
+        32,
+        40,
+        48,
+        64,
+        96,
+        128,
+        256
+      ],
+      "launcher": [
+        16,
+        20,
+        24,
+        32,
+        40,
+        48,
+        64,
+        96,
+        128,
+        256
+      ]
+    },
+    "desktop_resources_sha256": {
+      "quota_guard/assets/feiyu-mesh.json.gz": "ac2b7b3bca091f43af60342187b79c611f444193ddb901da45c8bcf7f34e6bb7",
+      "quota_guard/assets/whale-banner.png": "ce70175297eac1fc3bd1625e583f11a1ef0fc6d9a4ff5220ea09ded8f2113a3d",
+      "quota_guard/assets/whale-icon.ico": "5a71fed93d08b6f6e7b7c7ffb7440abbe814507d37d85ae85f431d1169a542c2",
+      "quota_guard/assets/whale-icon.png": "59a30a05d09845caab3b93f0d60dd009782118e85dd453ec936b20f995229c34",
+      "third_party/deepseek-gateway/LICENSE": "a5e40ce6d90791bf5382c67b61e19df1d4dbab6852f7f804e0316d549daee19d",
+      "third_party/deepseek-gateway/requirements-local.txt": "0e2e4a3d369dc3c3f00d5bfb344b41af187b8c62e7f62cf241bfce6223cea834",
+      "third_party/deepseek-gateway/upstream.zip": "76335f67f3820f063297b6745aca2707f3f55ae9e75e049066dec1693479bdf4",
+      "third_party/deepseek-gateway/启动本机网关.cmd": "3e662d29070eef63f571c47c5a35c61bc2e6a230eac7924c23a77f6bb41863a2"
+    }
+  },
+  "upgrade": {
+    "from": "0.2.0a3.dev11",
+    "to": "0.2.0a3.dev12",
+    "running_upgrade_refused": true,
+    "unchanged_data_files_count": 6,
+    "same_pending_operation": true,
+    "operation_state": "unknown_result",
+    "ordinary_reopen_gate": "REGISTRY_ACCOUNT_PENDING",
+    "shortcut_starts": 2,
+    "reused_primary_asset_groups": [
+      "local-ai",
+      "operator-ai",
+      "_internal/browser-runtime"
+    ],
+    "same_build_reinstall_preserved_data_and_assets": true,
+    "ledger_reopen_real_requests": 0
+  }
+}

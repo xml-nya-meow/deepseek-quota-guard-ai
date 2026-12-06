@@ -1,0 +1,74 @@
+{
+  "passed": true,
+  "version": "0.2.0a3.dev12",
+  "build_commit": "c38cd7f65bd95b27877aa09be16bf7e5421daf9a",
+  "build_id": "code-sha256-5d21579f39b28ffcf043f9f96568ff60f85d53d807b10662717bec94c78374cd",
+  "executable_sha256": "500d5652fbfaa8f44a60a5c5163df623dc862ea0439794cbbabab4c7e6572207",
+  "modes": {
+    "smoke": {
+      "seconds": 2.047,
+      "evidence": {
+        "passed": true,
+        "callback_errors": 0
+      }
+    },
+    "browser-smoke": {
+      "seconds": 1.625,
+      "evidence": {
+        "browser_started": true,
+        "version": "156.0.8078.4"
+      }
+    },
+    "ai-smoke": {
+      "seconds": 3.812,
+      "evidence": {
+        "model_ran": true,
+        "topics": [
+          "harness_managed",
+          "read_only_check",
+          "target_identity"
+        ]
+      }
+    },
+    "offline-acceptance": {
+      "seconds": 3.797,
+      "evidence": {
+        "schema": 1,
+        "version": "0.2.0a3.dev12",
+        "passed": true,
+        "transport": "synthetic",
+        "cases": [
+          "gui_template_import_sparse_rows",
+          "cooperative_close_cancels_timers",
+          "reopen_keeps_import_and_preferences",
+          "reopen_resumes_original_membership_plan_without_send",
+          "positive_quota_automatic_synthetic_send_once",
+          "under_quota_force_synthetic_send_once"
+        ],
+        "real_requests": 0,
+        "send_boundary_checks": 2
+      }
+    },
+    "portable-operator-acceptance": {
+      "seconds": 137.234,
+      "evidence": {
+        "passed": true,
+        "cases": {
+          "read-only-fee-review": {
+            "fee_queries": 1,
+            "revocation_requests": 0
+          },
+          "positive-quota-crossing": {
+            "fee_queries": 2,
+            "revocation_requests": 1
+          },
+          "response-drop-restart": {
+            "fee_queries": 2,
+            "revocation_requests": 1
+          }
+        },
+        "exe_sha256": "500d5652fbfaa8f44a60a5c5163df623dc862ea0439794cbbabab4c7e6572207"
+      }
+    }
+  }
+}
