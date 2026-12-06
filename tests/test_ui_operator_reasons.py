@@ -17,10 +17,14 @@ from quota_guard.ui import COLLECTION_RESULT_CODES, FEE_STATE_LABELS
 
 
 class OperatorReasonContractTests(unittest.TestCase):
-    def test_every_controlled_operator_error_has_a_collection_label(self):
+    def test_every_operator_error_except_last_key_retention_has_a_collection_label(self):
         from quota_guard.operator_runtime import _MESSAGES
         from quota_guard.web_operator import _REASONS
-        self.assertEqual(AI_COLLECTION_REASONS, set(_MESSAGES) | set(_REASONS))
+        # Keeping the last ordinary key is a deletion outcome. It cannot
+        # invalidate the current fee read or give it a failure label.
+        self.assertIn('KEY_LAST_NORMAL_RETAINED', _REASONS)
+        self.assertNotIn('KEY_LAST_NORMAL_RETAINED', COLLECTION_RESULT_CODES)
+        self.assertEqual(AI_COLLECTION_REASONS, (set(_MESSAGES) | set(_REASONS)) - {'KEY_LAST_NORMAL_RETAINED'})
         self.assertLessEqual(AI_COLLECTION_REASONS, COLLECTION_RESULT_CODES)
         for code in AI_COLLECTION_REASONS:
             self.assertEqual(FEE_STATE_LABELS[code], AI_COLLECTION_LABELS[code])
