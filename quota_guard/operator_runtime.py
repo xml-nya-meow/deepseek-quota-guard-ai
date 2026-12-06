@@ -358,12 +358,16 @@ class _WindowsServer:
 
 
 class OperatorRuntime:
-    """One resident inference process, one active decision, fresh task inputs.
+    """One resident inference process with a bounded set of independent KV slots.
 
     Closing this object is final. The owning browser service can replace the
     engine between operations, after the old process has been reclaimed.
     """
-    def __init__(self, assets=None, state_dir=None, emit=None, *, read_observation='flat'):
+    def __init__(self, assets=None, state_dir=None, emit=None, *, read_observation='flat', parallel_slots=1):
+        from .operator_layout import LayoutPlans
+        self.layout_plans = LayoutPlans()
+        if type(parallel_slots) is not int or parallel_slots not in (1, 2):
+            raise OperatorError('AI_INPUT_INVALID')
         if read_observation not in ('flat', 'table'):
             raise OperatorError('AI_INPUT_INVALID')
         self.read_observation = read_observation
@@ -373,6 +377,7 @@ class OperatorRuntime:
         self.ready = False; self.closed = False
         self.assets = None; self._server = None; self._temporary = None
         self._busy = threading.Lock(); self._lifecycle = threading.RLock()
+        self._slots = [self._busy] + [threading.Lock() for _ in range(parallel_slots - 1)]
         self._token = secrets.token_hex(24)
         self._http = loopback_http_opener()
         self.origin = None; self.last_metrics = {}; self.decisions = 0
@@ -434,8 +439,8 @@ class OperatorRuntime:
                 self.origin = f'http://127.0.0.1:{port}'
                 args = [str(self.assets['engine_path']), '--model', str(self.assets['model_path']),
                         '--host', '127.0.0.1', '--port', str(port), '--offline', '--no-webui',
-                        '--parallel', '1', '--threads', str(CONFIG['threads']),
-                        '--threads-batch', str(CONFIG['threads_batch']), '--ctx-size', '8192',
+                        '--parallel', str(len(self._slots)), '--threads', str(CONFIG['threads']),
+                        '--threads-batch', str(CONFIG['threads_batch']), '--ctx-size', str(CONFIG['context'] * len(self._slots)),
                         '--n-gpu-layers', '0', '--cache-ram', '0', '--cache-prompt', '--no-context-shift',
                         '--api-key', self._token, '--jinja', '--chat-template-file', str(self.assets['chat_template_path'])]
                 self._server = _WindowsServer()
@@ -468,7 +473,8 @@ class OperatorRuntime:
     def decide(self, task, observation, history, *, deadline):
         if isinstance(deadline, bool) or not isinstance(deadline, (float, int)) or not math.isfinite(deadline):
             raise OperatorError('AI_INPUT_INVALID')
-        if not self._busy.acquire(blocking=False):
+        slot = next((i for i, lock in enumerate(self._slots) if lock.acquire(blocking=False)), None)
+        if slot is None:
             raise OperatorError('AI_BUSY')
         began = time.monotonic(); metrics = {}
         try:
@@ -490,7 +496,7 @@ class OperatorRuntime:
             payload = {'prompt': prompt, 'n_predict': CONFIG['max_output_tokens'],
                        'temperature': CONFIG['temperature'], 'top_p': CONFIG['top_p'], 'top_k': CONFIG['top_k'],
                        'min_p': 0, 'seed': CONFIG['generation_seed'], 'json_schema': schema,
-                       'cache_prompt': CONFIG['cache_prompt'], 'stream': False, 'id_slot': 0}
+                       'cache_prompt': CONFIG['cache_prompt'], 'stream': False, 'id_slot': slot}
             response = self._request('/completion', payload, _remaining(step_deadline))
             _remaining(step_deadline)
             if self.closed:
@@ -522,7 +528,7 @@ class OperatorRuntime:
         finally:
             metrics['elapsed_ms'] = round((time.monotonic() - began) * 1000)
             self.last_metrics = metrics
-            self._busy.release()
+            self._slots[slot].release()
 
     def close(self):
         # Cooperative cancellation is visible even while start holds its launch

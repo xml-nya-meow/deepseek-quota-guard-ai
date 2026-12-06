@@ -180,8 +180,8 @@ class OperatorRuntimeTests(unittest.TestCase):
             with self.subTest(ids=ids), self.assertRaises(runtime.OperatorError):
                 runtime.build_messages({'kind': 'READ', 'target_ids': ids}, observation(), [])
 
-    def ready_model(self, result, *, token_count=10, delay=0, emit=None):
-        model = runtime.OperatorRuntime(emit=emit); model.ready = True
+    def ready_model(self, result, *, token_count=10, delay=0, emit=None, parallel_slots=1):
+        model = runtime.OperatorRuntime(emit=emit, parallel_slots=parallel_slots); model.ready = True
         requests = []
         def request(path, payload=None, timeout=30):
             requests.append((path, payload, timeout))
@@ -191,6 +191,19 @@ class OperatorRuntimeTests(unittest.TestCase):
             return result
         model._request = request
         return model, requests
+
+    def test_experimental_second_slot_uses_separate_cache_and_releases_after_error(self):
+        model, calls = self.ready_model(response_for({'tool':'poll_action','arguments':{}}), parallel_slots=2)
+        model._slots[0].acquire()
+        try:
+            model.decide(task(), observation(), [], deadline=time.monotonic()+3)
+            self.assertEqual([v['id_slot'] for p,v,_ in calls if p=='/completion'], [1])
+            with self.assertRaises(runtime.OperatorError):
+                model.decide({}, {}, [], deadline=time.monotonic()+3)
+            self.assertFalse(model._slots[1].locked())
+        finally:
+            model._slots[0].release()
+            model.close()
 
     def test_valid_public_action_returned_no_raw_production_trace(self):
         action = {'tool': 'act_on_node', 'arguments': {'ref': 'obs-1-n1', 'action': 'click'}}

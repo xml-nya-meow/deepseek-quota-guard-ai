@@ -21,6 +21,7 @@ from .platform_http import MAX_ADAPTIVE_KEYS, read_retry_after
 from .platform_keys import EDIT_URL, DeleteTarget
 from .operator_contract import MODEL_TOOLS, validate_action, public_ready
 from .operator_runtime import OperatorError
+from .operator_layout import ObservedStep
 
 STAGE_SECONDS = 180
 MAX_ACTIONS = 20
@@ -883,6 +884,19 @@ class WebOperator:
         batch_command = None
         previous_form = previous_action = None
         repetitions = 0
+        plans = getattr(self.runtime, 'layout_plans', None)
+        batch = None
+        demonstrated = {}
+        visited = set()
+        next_checkbox = None
+
+        def complete(result):
+            # Only publish observed steps after this stage achieved its scoped
+            # response. A rejected request, stale page or failed demo teaches nothing.
+            if batch is not None:
+                batch.steps.update(demonstrated)
+            return result
+
         try:
             with gate:
                 self.stage('正在准备费用页面' if task['kind']=='READ' else '正在准备 Key 管理页面')
@@ -893,7 +907,7 @@ class WebOperator:
                     _remaining(deadline)
                     self.page.wait_for_timeout(50)
                     if gate.violation:raise WebOperatorError(gate.violation,may_have_submitted=gate.sent)
-                    if gate.response is not None:return gate.response
+                    if gate.response is not None:return complete(gate.response)
                     if gate.response_error:
                         raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
                                             reason_code=gate.response_error, retryable=gate.response_retryable,
@@ -906,9 +920,9 @@ class WebOperator:
                             _remaining(deadline)
                             self.page.wait_for_timeout(50)
                             if gate.violation:raise WebOperatorError(gate.violation,may_have_submitted=True)
-                        return {'submitted':True}
+                        return complete({'submitted':True})
                     observation = self._wait_ready(gate,deadline,include_tables=include_tables)
-                    if gate.response is not None:return gate.response
+                    if gate.response is not None:return complete(gate.response)
                     if gate.response_error:
                         raise CostReadError('本次 AI 操作取得的费用响应不可用，请重新核验登录和网络。',
                                             reason_code=gate.response_error, retryable=gate.response_retryable,
@@ -953,12 +967,30 @@ class WebOperator:
                                 observation['can_reopen_fee_page'] = model_view['can_reopen_fee_page'] = True
                         else:
                             model_view = _preserve_read_selection(model_view, checkboxes, self.history)
-                    action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
+                    action = None
+                    layout_step = None
+                    if plans is not None and not getattr(self.runtime, 'needs_replacement', False):
+                        if batch is None:
+                            batch = plans.begin(self.page.context, task['kind'], len(task.get('target_ids', ())) or 1)
+                        layout_step = ObservedStep(task, model_view, name=getattr(gate.prepared, 'name', ''))
+                        if layout_step.key not in visited:
+                            action = layout_step.resolve(batch.steps.get(layout_step.key))
+                        visited.add(layout_step.key)
+                        if batch_command:
+                            selected_ids = frozenset(checkboxes[n['ref']] for n in model_view['nodes']
+                                                     if n['ref'] in checkboxes and n.get('checked') is True)
+                            if next_checkbox and next_checkbox[:2] == (layout_step.checkbox_layout, selected_ids):
+                                action = layout_step.resolve(next_checkbox[2]) or action
+                        next_checkbox = None
+                    reused = action is not None
+                    if not reused:
+                        action = self.runtime.decide(task,model_view,self.history,deadline=deadline)
                     _remaining(deadline)
                     intent = action.get('arguments',{}).get('action',action.get('tool'))
                     intent = intent if intent in {'click','scroll','type','select','accept','dismiss',
                                                   'poll_action','report_blocker','reopen_fee_page'} else 'invalid'
-                    self.emit('operator_model_action',phase=task['kind'],action=intent,step=step)
+                    self.emit('operator_layout_action' if reused else 'operator_model_action',
+                              phase=task['kind'],action=intent,step=step)
                     tool = action.get('tool')
                     if tool == 'reopen_fee_page':
                         if (task['kind'] != 'READ' or path != '/usage' or gate.sent or reopened
@@ -994,6 +1026,14 @@ class WebOperator:
                             'code':'STALE_REFERENCE' if stale else 'ACTION_FAILED',
                             'phase':'browser_action','side_effect':'not_started' if stale else 'not_inferred'}}
                         control=None
+                    if layout_step is not None:
+                        if result.get('status') == 'completed' and not reused:
+                            encoded = layout_step.encode(action)
+                            if encoded is not None:
+                                demonstrated[layout_step.key] = encoded
+                        elif result.get('status') == 'failed':
+                            batch.steps.pop(layout_step.key, None)
+                            demonstrated.pop(layout_step.key, None)
                     self.last_action = result
                     if batch_command:
                         identity = _batch_action_identity(action, model_view)
@@ -1007,6 +1047,12 @@ class WebOperator:
                         control['document_epoch'] = model_view['document_epoch']
                         if control.get('checked') is False:
                             control['disabled_page_commands'] = sorted(_page_commands(model_view, disabled=True))
+                            if layout_step and batch_command and layout_step.checkbox_layout:
+                                # Generalize a demonstrated checkbox step only after its
+                                # exact target changes from unselected to selected.
+                                next_checkbox = (layout_step.checkbox_layout,
+                                                 selected_ids | {control['row_tracking_id']},
+                                                 layout_step.encode(action))
                     self.history.append({'action':action,'result':result,'phase':task['kind'],
                                          'observed_control':control,'poll_status':result.get('status')})
                 raise WebOperatorError('AI_OPERATOR_ACTION_LIMIT',may_have_submitted=gate.sent)
