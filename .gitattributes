@@ -2,3 +2,7 @@
 local_ai/asset-lock.json text eol=lf
 # Published evidence hashes refer to UTF-8/LF bytes on every checkout.
 docs/evidence/operator-product-20261113/** text eol=lf
+# The exported upstream license must match the bytes in its source archive.
+third_party/deepseek-gateway/LICENSE text eol=lf
+third_party/deepseek-gateway/requirements-local.txt text eol=lf
+third_party/deepseek-gateway/*.cmd text eol=crlf

@@ -1,6 +1,10 @@
 # DeepSeek 额度管理 · 内置 4B 网页操作版
 
-**Windows 桌面候选版 `0.2.0a3.dev11`。** 双击以 `Setup.exe` 结尾的安装包即可进入工作台。以后双击桌面的鲸鱼娘图标启动。管理自己的平台 Key 时，按首页提示填表、登录、核对费用并开启自动管理；使用虚拟 Key 的团队可进入“团队网关”。两种发行包都包含 Chromium、本地 4B 网页操作模型及 0.5B 诊断模型。[使用说明](docs/desktop-quickstart.txt) · [团队网关](docs/gateway-option.md)
+**Windows 桌面候选版 `0.2.0a3.dev12`。** 双击以 `Setup.exe` 结尾的安装包即可进入工作台。以后双击桌面的肥鱼娘图标启动。按首页提示填表、登录、核对费用并开启自动管理。使用虚拟 Key 的团队可以进入“团队网关”。两种发行包都包含 Chromium、本地 4B 网页操作模型及 0.5B 诊断模型。[使用说明](docs/desktop-quickstart.txt) · [团队网关](docs/gateway-option.md)
+
+总览里的肥鱼娘捧着饭盆，周围的节点对应当前账本的人。点一个节点就能查看该人的累计费用和生效额度，再点“查看核对依据”可打开对应明细。各页上方的立体图也可以操作，例如点“待绑定”筛出名单，或点“待核实”查看原撤销记录。[工作台图解与验证记录](docs/feiyu-observatory.md)
+
+![额度观测台与一组示例账单](docs/images/desktop-dev12-overview.png)
 
 安装版更新时先正常退出主窗口，再双击新版安装包。桌面入口会切到新版，用户数据一直放在 `%LOCALAPPDATA%\DeepSeekQuotaGuardAI\用户数据`。选择保存在其他位置的账本时，升级继续沿用该位置。首次从便携版改用安装版，可在软件里选择原账本。使用 ZIP 时，请完整解压到较浅的可写目录，然后打开包内的 `DeepSeekQuotaGuardAI` 文件夹。[安装与升级验收](docs/windows-installer.md)
 

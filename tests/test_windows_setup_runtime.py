@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -60,6 +61,22 @@ class WindowsSetupTests(unittest.TestCase):
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
 
+    def shortcut_command(self, path, command, *, save=False, **variables):
+        script = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+                  "$link=(New-Object -ComObject WScript.Shell).CreateShortcut($env:DQG_LINK); ")
+        # WSH can silently load an empty object when the .lnk filename has a character
+        # outside the system ANSI code page. Keep the independent fixture helper ASCII.
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            scratch = Path(folder) / 'fixture.lnk'
+            if path.exists():
+                shutil.copyfile(path, scratch)
+            env = {**os.environ, 'DQG_LINK': str(scratch), **{k: str(v) for k, v in variables.items()}}
+            result = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                                              script + command], env=env, timeout=30, encoding='utf-8-sig')
+            if save:
+                shutil.copyfile(scratch, path)
+            return result.strip()
+
     def test_upgrade_links_equal_assets_and_preserves_foreign_shortcut_and_old_release(self):
         old, new = self.versions
         self.root.joinpath('Desktop').mkdir()
@@ -81,7 +98,8 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertEqual((self.program / 'current.txt').read_text(encoding='utf-8'), new[1])
         self.assertEqual(pending.read_text(encoding='utf-8'), 'original')
         self.assertEqual(foreign.read_bytes(), b'unrelated file')
-        self.assertEqual(len(list((self.root / 'Desktop').glob('*.lnk'))), 2)
+        self.assertEqual(sorted(p.name for p in foreign.parent.glob('*.lnk')),
+                         ['DeepSeek 额度管理 (2).lnk', foreign.name])
         self.assertTrue((source / 'operator-ai/model.gguf').samefile(target / 'operator-ai/model.gguf'))
         self.assertTrue((source / '_internal/browser-runtime/chrome').samefile(target / '_internal/browser-runtime/chrome'))
         self.assertFalse((source / 'DeepSeekQuotaGuardAI.exe').samefile(target / 'DeepSeekQuotaGuardAI.exe'))
@@ -91,26 +109,61 @@ class WindowsSetupTests(unittest.TestCase):
         self.install(new[0])
         self.assertEqual((asset.stat().st_ino, asset.stat().st_mtime_ns), identity)
 
+    def test_upgrade_preserves_numbered_shortcut_after_original_name_becomes_available(self):
+        old, new = self.versions
+        desktop = self.root / 'Desktop'
+        desktop.mkdir()
+        foreign = desktop / 'DeepSeek 额度管理.lnk'
+        foreign.write_bytes(b'unrelated file')
+        self.install(old[0])
+        foreign.unlink()
+        self.install(new[0])
+        self.install(new[0])
+        self.assertEqual([p.name for p in desktop.glob('*.lnk')], ['DeepSeek 额度管理 (2).lnk'])
+
+    def test_renamed_shortcut_through_old_launcher_alias_rebinds_and_leaves_others_intact(self):
+        old, new = self.versions
+        self.install(old[0])
+        desktop = self.root / 'Desktop'
+        launcher = self.program / 'Launch.exe'
+        alias = self.root / 'original-launcher.exe'
+        os.link(launcher, alias)
+        owned, = desktop.glob('*.lnk')
+        renamed = owned.rename(desktop / '我的额度工具 🐋.lnk')
+        self.shortcut_command(renamed, '$link.TargetPath=$env:DQG_TARGET; $link.Save()', save=True, DQG_TARGET=alias)
+        self.assertTrue(Path(self.shortcut_command(renamed, '$link.TargetPath')).samefile(alias))
+        unrelated = self.root / 'Launch.exe'
+        unrelated.write_bytes(b'foreign application')
+        foreign = desktop / 'DeepSeek 额度管理.lnk'
+        self.shortcut_command(foreign, "$link.TargetPath=$env:DQG_TARGET; "
+                              "$link.Arguments='--launch-installed'; $link.Save()", save=True, DQG_TARGET=unrelated)
+        foreign_arguments = desktop / '其他用途.lnk'
+        self.shortcut_command(foreign_arguments, "$link.TargetPath=$env:DQG_TARGET; "
+                              "$link.Arguments='--another-command'; $link.Save()", save=True, DQG_TARGET=launcher)
+        saved = {path: path.read_bytes() for path in (foreign, foreign_arguments)}
+        self.install(new[0])
+        self.assertFalse(launcher.samefile(alias))
+        self.assertEqual(set(desktop.glob('*.lnk')), {renamed, *saved})
+        self.assertTrue(Path(self.shortcut_command(renamed, '$link.TargetPath')).samefile(launcher))
+        self.assertEqual(self.shortcut_command(renamed, '$link.Arguments'), '--launch-installed')
+        for path, previous in saved.items():
+            self.assertEqual(path.read_bytes(), previous)
+
     def test_upgrading_an_unbranded_install_updates_the_shortcut_launcher_and_setup_icons(self):
         from tools.verify_windows_install import verify_executable_icon
 
         old, new = self.versions
         self.install(old[0])
         link, = (self.root / 'Desktop').glob('*.lnk')
-        env = {**os.environ, 'DQG_QA_LINK':str(link)}
-        command = "$link=(New-Object -ComObject WScript.Shell).CreateShortcut($env:DQG_QA_LINK); "
         # The original installer left IconLocation unspecified.
-        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
-                        command + "$link.IconLocation=',0'; $link.Save()"], env=env, timeout=30, check=True)
+        self.shortcut_command(link, "$link.IconLocation=',0'; $link.Save()", save=True)
         self.install(new[0])
         icon = self.program / 'versions' / new[1] / '_internal/quota_guard/assets/whale-icon.ico'
         launcher = self.program / 'Launch.exe'
         for executable in (new[0], launcher):
             sizes = verify_executable_icon(executable, icon)
             self.assertTrue({16, 32, 256}.issubset(sizes))
-        command += "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $link.IconLocation"
-        location = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
-                                           encoding='utf-8-sig', env=env, timeout=30)
+        location = self.shortcut_command(link, '$link.IconLocation')
         target, index = location.strip().rsplit(',', 1)
         self.assertEqual((Path(target), int(index)), (launcher, 0))
 
@@ -228,6 +281,26 @@ class WindowsSetupTests(unittest.TestCase):
             app = self.program / 'versions' / release / 'DeepSeekQuotaGuardAI.exe'
             shutil.copyfile(probe, app)
             self.assert_launched([self.program / 'Launch.exe'], app, self.root / 'Data')
+
+    def test_windows_opens_renamed_shortcut_in_unicode_profile_after_upgrade(self):
+        from tools.verify_windows_install import shortcut
+
+        self.root = self.root / '测试用户 🐋'
+        self.root.mkdir()
+        self.program = self.root / 'Programs' / 'DeepSeekQuotaGuardAI'
+        probe = self.compile_app_probe()
+        desktop = self.root / 'Desktop'
+        renamed = desktop / '额度助手 🐋.lnk'
+        for setup, release in self.versions:
+            self.install(setup)
+            if not renamed.exists():
+                (desktop / 'DeepSeek 额度管理.lnk').rename(renamed)
+            self.assertEqual(list(desktop.glob('*.lnk')), [renamed])
+            self.assertEqual(shortcut(self.root, os.environ.copy()), renamed)
+            app = self.program / 'versions' / release / 'DeepSeekQuotaGuardAI.exe'
+            shutil.copyfile(probe, app)
+            self.assert_launched([sys.executable, '-I', '-B', '-c', 'import os,sys; os.startfile(sys.argv[1])',
+                                  renamed], app, self.root / 'Data')
 
     def test_installed_launcher_runs_when_profile_has_local_app_data_but_no_desktop(self):
         from tools.verify_windows_install import test_environment

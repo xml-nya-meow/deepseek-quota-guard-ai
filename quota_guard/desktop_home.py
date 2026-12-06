@@ -4,7 +4,9 @@ from tkinter import ttk
 
 from .fee_review import FeeReviewFrame, amount_text
 from .gateway_ui import GatewayPanel
-from .whale_art import WhaleArtwork, window_icon
+from .whale_art import window_icon
+from .quota_observatory import QuotaObservatory
+from .workspace_scene import WorkspaceScene
 from .window_layout import watch_writes
 ROUTES = (
     ("overview", "总览", "总览", "\ue80f"),
@@ -118,6 +120,7 @@ class DesktopHome:
         self.deck = app.review_tabs = WorkspaceDeck(app.root, self._selected_page)
         self.deck.pack(fill="both", expand=True)
         pages = {}
+        self.scenes = {}
         for key, title, short, glyph in ROUTES:
             if key == "fees":
                 factory = lambda owner: FeeReviewFrame(owner, on_start=app._button_command("start", app.start))
@@ -126,6 +129,10 @@ class DesktopHome:
             else:
                 factory = ttk.Frame
             pages[key] = self.deck.add_page(key, title, factory)
+            if key != 'overview':
+                scene = WorkspaceScene(self.deck.scrollers[key].content, key, self._scene_action)
+                scene.pack(fill='x', before=pages[key], pady=(0, 7))
+                self.scenes[key] = scene
             row = ttk.Frame(rail, style="Shell.Rail.TFrame")
             row.pack(fill="x", padx=6, pady=1)
             icon = ttk.Label(row, text=glyph, style="Shell.Icon.TLabel", font=("Segoe MDL2 Assets", 13))
@@ -139,6 +146,7 @@ class DesktopHome:
         app.fee_review = pages["fees"]
         app.reports_tab = pages["activity"]
         self.gateway_tab = pages["gateway"]
+        self.gateway_tab.on_health_change = self._update_scenes
         self.tools_tab = pages["settings"]
         app.buttons["start"] = app.fee_review.start_button
         self._build_overview(app.overview_tab)
@@ -166,6 +174,66 @@ class DesktopHome:
         if key in {"activity", "recovery"} and app.config:
             app.refresh_events()
         self.operation_views.refresh()
+        self._update_scenes()
+
+    def _update_scenes(self):
+        app = self.app
+        visible = self.deck.detached | {self.deck.current}
+        review = app.fee_review.data
+        rows = [row for row in review.rows if review.managed(row) and row.get('status') not in
+                {'retired', 'absent_verified'}] if review else []
+        facts = dict(managed=len(rows), bound=sum(bool(r.get('tracking_id')) for r in rows),
+                     candidates=sum(review.candidate(r) for r in rows),
+                     complete=sum(bool(review.identity_current and review.fees_current and r.get('complete')) for r in rows),
+                     pending=len(app.activity_report.pending_snapshot[1]), events=app.activity_report.event_count,
+                     fee_events=app.activity_report.fee_event_count,
+                     observing=app.observing, automatic=app.automatic, session_ready=app.session_ready,
+                     fees_current=bool(review and review.identity_current and review.fees_current),
+                     ledger_ready=bool(app.config), gateway_online=self.gateway_tab.online, interval=app.poll_interval_seconds)
+        for route in visible:
+            if route in self.scenes:
+                self.scenes[route].show(facts)
+
+    def _scene_action(self, action):
+        route, command = action.split('.')
+        app = self.app
+        if route == 'people':
+            self.people_query.set('')
+            self.people_filter.set({'list': '全部人员', 'bound': '受管已绑定', 'unbound': '受管待绑定'}[command])
+            return
+        if route == 'fees':
+            app.fee_review.search.set('')
+            app.fee_review.filter.set({'all':'全部', 'incomplete':'费用待补全', 'triggered':'已达线'}[command])
+            return
+        if route == 'activity' or action == 'recovery.history':
+            if route != 'activity':
+                self.go('activity')
+            app.activity_report.search.set('')
+            app.activity_report.view_filter.set({'all':'全部', 'history':'操作与恢复', 'fees':'费用与额度',
+                                                 'pending':'待核实'}[command])
+            return
+        if route == 'gateway':
+            gate = self.gateway_tab
+            gate.views.select(1 if command == 'upstream' else 0)
+            if command != 'upstream':
+                (gate.copy if command == 'client' else gate.health).focus_set()
+            return
+        if action == 'settings.interval':
+            self.go('manage')
+        destinations = {
+            'manage.account': app.buttons['login'], 'manage.fees': app.buttons['collect'],
+            'manage.monitor': self.operation_views.start, 'settings.interval': app.poll_interval_entry,
+            'settings.data': app.buttons['folder'], 'settings.defaults': app.buttons['table_defaults'],
+            'recovery.original': app.buttons['responsibility'], 'recovery.pending': self.operation_views.pending,
+        }
+        target = destinations.get(action)
+        if target is not None:
+            scroller = self.deck.scrollers['manage' if action == 'settings.interval' else route]
+            target.update_idletasks()
+            offset = target.winfo_rooty() - scroller.content.winfo_rooty()
+            if offset < scroller.canvas.canvasy(0) or offset+target.winfo_height() > scroller.canvas.canvasy(scroller.canvas.winfo_height()):
+                scroller.canvas.yview_moveto(max(0, offset-24) / max(1, scroller.content.winfo_height()))
+            target.focus_set()
 
     def toggle_sidebar(self):
         self.prefer_compact = not self.compact
@@ -207,124 +275,10 @@ class DesktopHome:
         return button
 
     def _build_overview(self, pane):
-        app = self.app
-        hero = ttk.Frame(pane, style="Workspace.Hero.TFrame")
-        hero.pack(fill="x", pady=(0, 12))
-        hero.columnconfigure(0, weight=3, uniform="hero")
-        hero.columnconfigure(1, weight=2, uniform="hero")
-        self.artwork = WhaleArtwork(hero)
-        self.artwork.grid(row=0, column=1, sticky="nsew")
-        copy = ttk.Frame(hero, style="Workspace.Hero.TFrame", padding=(18, 14))
-        copy.grid(row=0, column=0, sticky="nsew")
-        self.stage = tk.StringVar(value="首次使用")
-        ttk.Label(copy, textvariable=self.stage, style="Workspace.Stage.TLabel", font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
-        heading = ttk.Label(copy, textvariable=self.title, style="Workspace.Heading.TLabel", wraplength=440,
-                            font=("Microsoft YaHei UI", 19, "bold"))
-        heading.pack(anchor="w", pady=(3, 2))
-        hint = ttk.Label(copy, textvariable=self.hint, style="Workspace.Hint.TLabel", wraplength=440, justify="left")
-        hint.pack(anchor="w")
-        copy.bind("<Configure>", lambda e: self._wrap((heading, hint), e.width - 42))
-        self.action_bar = ttk.Frame(copy, style="Workspace.Hero.TFrame")
-        self.action_bar.pack(fill="x", pady=(10, 0))
-        self.primary = ttk.Button(self.action_bar, style="Workspace.Primary.TButton", command=self._primary)
-        self.primary.pack(side="left")
-        if app.on_demo is not None:
-            self.demo = ttk.Button(self.action_bar, text="体验示例账本", style="Workspace.Ghost.TButton", command=app.on_demo)
-            self.demo.pack(side="left", padx=(8, 0))
-        def size_banner(event):
-            # Leave enough width for both native focusable actions at larger
-            # Windows text scales. Very small windows keep the full workflow.
-            text_width = self.action_bar.winfo_reqwidth() + 42
-            show_art = event.width * .60 >= text_width
-            if show_art and not self.artwork.winfo_manager():
-                copy.grid_configure(columnspan=1)
-                self.artwork.grid()
-            elif not show_art and self.artwork.winfo_manager():
-                self.artwork.grid_remove()
-                copy.grid_configure(columnspan=2)
-        hero.bind("<Configure>", size_banner)
-
-        self.metrics = ttk.Frame(pane)
-        self.metric_values = []
-        for col, (label, target) in enumerate((("本期总预算", "settings"), ("公共人均额度", "fees"), ("纳入管理", "people"))):
-            self.metrics.columnconfigure(col, weight=1, uniform="metric")
-            card = ttk.Frame(self.metrics, style="Workspace.Card.TFrame", padding=(12, 6))
-            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 3, 0 if col == 2 else 3))
-            ttk.Button(card, text=label + "  ›", style="Workspace.Metric.TButton", command=lambda t=target: self.go(t)).pack(anchor="w")
-            value = tk.StringVar()
-            self.metric_values.append(value)
-            number = ttk.Label(card, textvariable=value, style="Workspace.Value.TLabel", wraplength=200,
-                               font=("Microsoft YaHei UI", 18, "bold"))
-            number.pack(anchor="w")
-            card.bind("<Configure>", lambda e, field=number: field.configure(wraplength=max(40, e.width - 28)))
-
-        self.overview_body = ttk.Frame(pane)
-        self.overview_body.pack(fill='x')
-        panel = ttk.Frame(self.overview_body, padding=(15, 10), style='Workspace.Card.TFrame')
-        panel.pack(fill='x')
-        self.health = tk.StringVar()
-        self.health_note = tk.StringVar()
-        bar = ttk.Frame(panel, style='Workspace.Card.TFrame')
-        bar.pack(fill='x')
-        ttk.Label(bar, text='额度分布', style='Workspace.Value.TLabel', font=('Microsoft YaHei UI', 14, 'bold')).pack(side='left')
-        ttk.Button(bar, text='查看费用核对  ›', style='Workspace.Metric.TButton',
-                   command=lambda: self.go('fees')).pack(side='right')
-        self.bands = tk.Canvas(panel, height=8, highlightthickness=0, borderwidth=0, background='#35566a')
-        self.bands.pack(fill='x', pady=(12, 7))
-        self.band_counts = ()
-        self.bands.bind('<Configure>', self._draw_bands)
-        ttk.Label(panel, textvariable=self.health, style='Workspace.Caption.TLabel', wraplength=420).pack(anchor='w')
-        headings = ttk.Frame(pane)
-        headings.pack(fill='x', pady=(14, 2))
-        ttk.Label(headings, text='巡检与待办', font=('Microsoft YaHei UI', 14, 'bold')).pack(side='left')
-        ttk.Button(headings, text='查看运行日志  ›', style='Shell.Tool.TButton',
-                   command=lambda: self.go('activity')).pack(side='right')
-        tasks = ttk.Frame(pane, style='Workspace.Card.TFrame', padding=(15, 10))
-        tasks.pack(fill='x')
-        ttk.Label(tasks, textvariable=self.health_note, style='Workspace.Caption.TLabel', wraplength=430).pack(anchor='w')
-        actions = ttk.Frame(tasks, style='Workspace.Card.TFrame')
-        actions.pack(fill='x', pady=(7, 0))
-        for name, key in (('管理巡检', 'manage'), ('核实撤销', 'recovery'), ('团队网关', 'gateway')):
-            ttk.Button(actions, text=name, command=lambda k=key: self.go(k)).pack(side='left', padx=(0, 6))
-        self.attention = ttk.Frame(pane, padding=(15, 8), style='Workspace.Card.TFrame')
-        self.attention.columnconfigure(1, weight=1)
-        ttk.Label(self.attention, text='需要核对的人员', style='Workspace.Value.TLabel',
-                  font=('Microsoft YaHei UI', 12, 'bold')).grid(row=0, column=0, columnspan=2, sticky='w')
-        self.attention_rows = []
-        for idx in range(3):
-            target = ttk.Button(self.attention, style='Workspace.Metric.TButton',
-                                command=lambda n=idx: self._locate_attention(n))
-            state = ttk.Label(self.attention, style='Workspace.Caption.TLabel')
-            self.attention_rows.append((target, state))
-        self.attention_targets = []
-
-    def _locate_attention(self, index):
-        if index >= len(self.attention_targets):
-            return
-        name, tracking = self.attention_targets[index]
-        self.go('people')
-        self.people_query.set(tracking or name)
-        matches = [i for i, row in enumerate(self.app.rows)
-                   if row.get('name') == name and row.get('tracking_id') == tracking]
-        if len(matches) == 1:
-            iid = str(matches[0])
-            self.app.tree.selection_set(iid)
-            self.app.tree.see(iid)
-            self.app._selection()
-
-    def _draw_bands(self, _event=None):
-        self.bands.delete('band')
-        total = sum(self.band_counts)
-        if not total:
-            return
-        end = 0
-        width = self.bands.winfo_width()
-        for count, color in zip(self.band_counts, ('#46b6b0', '#ed9b66', '#889ab8')):
-            left = end
-            end += count
-            if count:
-                self.bands.create_rectangle(round(width * left / total), 0, round(width * end / total),
-                                            self.bands.winfo_height(), fill=color, width=0, tags='band')
+        self.observatory = QuotaObservatory(pane, self)
+        self.observatory.pack(fill='both', expand=True)
+        self.primary = self.observatory.primary
+        self.demo = self.observatory.demo
 
     def _build_people(self, pane):
         app = self.app
@@ -343,6 +297,9 @@ class DesktopHome:
         search.pack(fill='x', pady=(0, 5))
         ttk.Label(search, text='查找名称或 Tracking ID').pack(side='left')
         self.people_query = tk.StringVar()
+        self.people_filter = tk.StringVar(pane, '全部人员')
+        ttk.Combobox(search, state='readonly', width=10, textvariable=self.people_filter,
+                     values=('全部人员','受管已绑定','受管待绑定')).pack(side='left', padx=(0, 4))
         ttk.Entry(search, textvariable=self.people_query, width=18).pack(side='left', fill='x', expand=True, padx=6)
         ttk.Button(search, text='清除', command=lambda: self.people_query.set('')).pack(side='right')
         summary = ttk.Label(pane, textvariable=self.roster_summary, style="Muted.TLabel", wraplength=820)
@@ -387,16 +344,21 @@ class DesktopHome:
         detail.pack(side="left", fill="x", expand=True)
         self.row_bar.bind("<Configure>", lambda e: self._wrap((detail,), e.width - self.row_menu.winfo_reqwidth() - 20))
         watch_writes(pane, self.people_query, self.filter_people)
+        watch_writes(pane, self.people_filter, self.filter_people)
 
     def filter_people(self, *_args):
         app = self.app
         review = app.fee_review.data
         query = self.people_query.get().casefold().strip()
+        selected_filter = self.people_filter.get()
         ordered = []
         for i, row in enumerate(app.rows):
             iid = str(i)
             exists = app.tree.exists(iid)
             match = not query or any(query in str(row.get(field) or '').casefold() for field in ('name', 'tracking_id'))
+            if selected_filter != '全部人员':
+                active = bool(row.get('name')) and row.get('amount') is not None and row['amount'] >= 0 and row.get('status') not in {'retired', 'absent_verified'}
+                match = match and active and bool(row.get('tracking_id')) == (selected_filter == '受管已绑定')
             if match:
                 ordered.append(iid)
             if not match and exists:
@@ -409,7 +371,7 @@ class DesktopHome:
                     amount_text(row.get('share')), cost, status), tags=(review.tag(evidence),) if evidence is not None else ())
         if tuple(ordered) != app.tree.get_children():
             app.tree.set_children('', *ordered)
-        if self.people_query.get():
+        if query or selected_filter != '全部人员':
             self.empty.configure(text='没有匹配的人员')
         else:
             self.empty.configure(text='尚未添加人员')
@@ -458,7 +420,6 @@ class DesktopHome:
         else:
             self.status.set(f"全自动管理{mode}")
         self.state_badge.configure(style="Workspace.Active.TLabel" if app.observing else "Workspace.State.TLabel")
-        self.stage.set("运行状态" if app.busy or app.observing or app.interrupting else "接下来")
         if action:
             if not self.primary.winfo_manager():
                 options = {"before": self.demo} if self.app.on_demo is not None else {}
@@ -482,55 +443,18 @@ class DesktopHome:
         else:
             self.edit.pack_forget()
         if app.config:
-            count = sum(bool(r.get("name")) and r.get("amount") is not None and r["amount"] >= 0 for r in app.rows)
             period = "各 Key 创建以来累计" if app.config.fee_basis == "key_lifetime" else f"自 {app.config.start_date} 起累计"
             latest = f"    ·    最近成功读费 {app.last_fee_read_at}（UTC+8）" if app.last_fee_read_at else ""
             recovery = app.recovery_status_text()
             attention = f"\n等待复查：{recovery}" if recovery else ""
-            for value, text in zip(self.metric_values, (f"¥{amount_text(app.config.total_budget)}",
-                                  f"¥{amount_text(app.config.share)}", f"{count} 人")):
-                value.set(text)
-            if not self.metrics.winfo_manager():
-                self.metrics.pack(fill="x", before=self.overview_body, pady=(0, 10))
             self.roster_summary.set(f"{period}{latest}{attention}")
         else:
-            self.metrics.pack_forget()
             self.roster_summary.set("新建名单后，这里会列出个人额度、公共额度、累计费用和当前状态。")
         if app.tree.get_children():
             self.empty.place_forget()
         else:
             self.empty.place(in_=app.tree, relx=.5, rely=.56, anchor="center")
         self.row_menu.configure(state="normal" if app.tree.selection() else "disabled")
-        review = app.fee_review.data
-        counts = [0, 0, 0]
-        attention = []
-        if review:
-            for row in review.rows:
-                if review.managed(row) and row.get('status') not in {'retired', 'absent_verified'}:
-                    state = review.state(row)
-                    band = 1 if review.candidate(row) else 0 if state == '额度内' else 2
-                    counts[band] += 1
-                    if band and len(attention) < len(self.attention_rows):
-                        attention.append((row, state))
-        self.attention_targets = [(row['name'], row.get('tracking_id')) for row, _ in attention]
-        for i, (target, label) in enumerate(self.attention_rows):
-            if i < len(attention):
-                row, state = attention[i]
-                name = row['name']
-                target.configure(text=(name if len(name) <= 20 else name[:19] + '…') + '  ›')
-                target.grid(row=i+1, column=0, sticky='w', pady=2, padx=(0, 12))
-                label.configure(text=state)
-                label.grid(row=i+1, column=1, sticky='e')
-            else:
-                target.grid_remove()
-                label.grid_remove()
-        if attention and not self.attention.winfo_manager():
-            self.attention.pack(fill='x', pady=(8, 0))
-        elif not attention:
-            self.attention.pack_forget()
-        self.band_counts = tuple(counts)
-        self.health.set(f'额度内 {counts[0]}　·　已达线 {counts[1]}　·　待核对 {counts[2]}' if sum(counts) else '尚无可统计的人员')
-        pending = sum(r.get('status') in {'recovery_pending', 'present_unresolved'} for r in app.rows)
-        self.health_note.set(f'待核实撤销 {pending} 项　·　' + (f'最近成功读费 {app.last_fee_read_at}（UTC+8）' if app.last_fee_read_at else '尚无成功读取记录'))
-        self._draw_bands()
+        self.observatory.show(app)
         self.operation_views.refresh()
+        self._update_scenes()

@@ -1529,6 +1529,7 @@ class App:
                     if (row.get('tracking_id') == tracking_id and row.get('operation_id') == operation_id
                             and row.get('status') in {'recovery_pending', 'present_unresolved'}):
                         self.desktop.people_query.set('')
+                        self.desktop.people_filter.set('全部人员')
                         self.review_tabs.select(self.people_tab)
                         self.tree.selection_set(str(index))
                         self.tree.focus(str(index))

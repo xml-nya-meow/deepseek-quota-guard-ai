@@ -16,6 +16,8 @@ class GatewayPanel(ttk.Frame):
         super().__init__(parent, padding=(18, 14))
         self.home = Path(home_folder)
         self._timer = None
+        self.online = None
+        self.on_health_change = None
         self.columnconfigure(0, weight=1)
         try:
             config = GatewayConfig.load(self.home)
@@ -81,6 +83,9 @@ class GatewayPanel(ttk.Frame):
         watch_writes(self, self.proxy, self._edited)
 
     def _edited(self, *_):
+        self.online = None
+        if self.on_health_change:
+            self.on_health_change()
         self.status.set('业务地址已编辑，请重新检查连接。')
 
     def _destroy(self, event):
@@ -139,20 +144,24 @@ class GatewayPanel(ttk.Frame):
         def work():
             # Communicate via the queue only. The tab may have been closed.
             try:
-                _, message = check_health(address)
+                success, message = check_health(address)
             except Exception:
+                success = False
                 message = '健康检查未完成，请核对业务地址后重试。'
-            results.put(message)
+            results.put((success, message))
 
         def collect():
             self._timer = None
             try:
-                message = results.get_nowait()
+                success, message = results.get_nowait()
             except Empty:
                 self._timer = self.after(100, collect)
                 return
             self.health.state(['!disabled'])
             if self.proxy.get().strip().rstrip('/') == address:
+                self.online = success
+                if self.on_health_change:
+                    self.on_health_change()
                 self.status.set(message)
         Thread(target=work, name='gateway-health', daemon=True).start()
         self._timer = self.after(100, collect)

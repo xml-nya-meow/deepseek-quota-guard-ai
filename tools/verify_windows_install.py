@@ -14,12 +14,19 @@ import sys
 import time
 from zipfile import ZipFile
 
+from packaging.version import Version
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE))
 APP = 'DeepSeekQuotaGuardAI.exe'
 TITLE = 'DeepSeek 额度管理'
 MARKER = 'Synthetic installer upgrade fixture v1'
+DEV11_DESKTOP = frozenset({
+    'quota_guard/assets/whale-icon.ico', 'quota_guard/assets/whale-icon.png', 'quota_guard/assets/whale-banner.png',
+    'third_party/deepseek-gateway/upstream.zip', 'third_party/deepseek-gateway/LICENSE',
+    'third_party/deepseek-gateway/requirements-local.txt', 'third_party/deepseek-gateway/启动本机网关.cmd',
+})
+DEV12_DESKTOP = DEV11_DESKTOP | {'quota_guard/assets/feiyu-mesh.json.gz'}
 
 
 def check(condition, message):
@@ -83,6 +90,19 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def installed_desktop_resources(folder, metadata):
+    version = Version(metadata['application_version'])
+    declared = metadata.get('desktop_resources_sha256')
+    if version < Version('0.2.0a3.dev11') and declared is None:
+        return None
+    required = DEV11_DESKTOP if version < Version('0.2.0a3.dev12') else DEV12_DESKTOP
+    check(isinstance(declared, dict) and set(declared) == required,
+          'Installed desktop resource manifest is incomplete or unexpected for ' + str(version))
+    installed = {name: sha(folder / '_internal' / name) for name in sorted(required)}
+    check(installed == declared, 'Installed artwork or gateway resources changed')
+    return installed
+
+
 def plain_descendant(path, root):
     check(path.resolve().is_relative_to(root) and path.resolve() != root,
           'Unexpected path outside the isolated installation')
@@ -101,8 +121,12 @@ def active_build(root):
     folder = plain_descendant(install / 'versions' / release, root)
     metadata = json.loads((folder / 'BUILD-INFO.json').read_text(encoding='utf-8-sig'))
     check((folder / APP).is_file(), 'Active release is missing its application')
-    return folder, {'release':release, 'version':metadata['application_version'], 'commit':metadata['build_commit'],
-                    'build_id':metadata['build_id'], 'exe_sha256':sha(folder / APP)}
+    build = {'release':release, 'version':metadata['application_version'], 'commit':metadata['build_commit'],
+             'build_id':metadata['build_id'], 'exe_sha256':sha(folder / APP)}
+    resources = installed_desktop_resources(folder, metadata)
+    if resources is not None:
+        build['desktop_resources_sha256'] = resources
+    return folder, build
 
 
 def resource_identities(folder):
@@ -262,13 +286,18 @@ def shortcut(root, env):
     links = list((root / 'Desktop').glob('*.lnk'))
     check(len(links) == 1, 'Expected exactly one test desktop shortcut')
     link = plain_descendant(links[0], root)
-    command = ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
-               "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:DQG_QA_LINK); "
-               "@{target=$s.TargetPath; arguments=$s.Arguments} | ConvertTo-Json -Compress")
+    # Explorer's property system reads the actual Unicode filename independently of the
+    # installer's IShellLinkW code, including for Chinese names on a Western locale.
+    command = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+               "$d=(New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($env:DQG_QA_LINK)); "
+               "$s=$d.ParseName([IO.Path]::GetFileName($env:DQG_QA_LINK)); "
+               "@{target=$s.ExtendedProperty('System.Link.TargetParsingPath'); "
+               "arguments=$s.ExtendedProperty('System.Link.Arguments')} | ConvertTo-Json -Compress")
     values = json.loads(subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive',
         '-Command', command], env={**env, 'DQG_QA_LINK':str(link)}, encoding='utf-8-sig', timeout=30))
-    check(Path(values['target']) == root / 'Programs' / 'DeepSeekQuotaGuardAI' / 'Launch.exe'
-          and values['arguments'].strip() == '--launch-installed', 'Shortcut bypasses the stable launcher')
+    expected = root / 'Programs' / 'DeepSeekQuotaGuardAI' / 'Launch.exe'
+    check(values['target'] and Path(values['target']).resolve(strict=True) == expected.resolve(strict=True)
+          and values['arguments'] == '--launch-installed', 'Shortcut bypasses the stable launcher')
     return link
 
 
@@ -418,14 +447,10 @@ def verify_default(setup, root, result):
     owned = ui.find_app(folder / APP, home)
     try:
         result['initial_install_launched'] = owned[2]
-        resources = json.loads((folder / 'BUILD-INFO.json').read_text(encoding='utf-8')).get('desktop_resources_sha256')
+        resources = result['build'].get('desktop_resources_sha256')
         if resources is not None:  # Older portable packages predate these resources.
-            from build import DESKTOP_FILES
-            internal = folder / '_internal'
-            installed = {name: sha(internal / name) for name in DESKTOP_FILES}
-            check(installed == resources, 'Installed artwork or gateway resources changed')
-            result['desktop_resources_sha256'] = installed
-            icon = internal / 'quota_guard/assets/whale-icon.ico'
+            result['desktop_resources_sha256'] = resources
+            icon = folder / '_internal/quota_guard/assets/whale-icon.ico'
             result['windows_icon_sizes'] = {role: verify_executable_icon(exe, icon)
                     for role, exe in [('application', folder / APP), ('installer', setup),
                                       ('launcher', folder.parent.parent / 'Launch.exe')]}

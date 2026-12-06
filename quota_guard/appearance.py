@@ -217,6 +217,10 @@ def apply_theme(root: tk.Misc, theme: str) -> None:
         root.option_add(option, value)
 
     def recolor(widget):
+        if isinstance(widget, tk.Frame) and widget.winfo_class() == 'QuotaObservatoryHero':
+            # The plotted scene and its readout share one fixed, high-contrast
+            # palette. Changing a surrounding Windows theme leaves it intact.
+            return
         # ttk.Entry also inherits tkinter.Entry, but rejects classic color
         # options. Its colors are supplied by the style above instead.
         if isinstance(widget, ttk.Widget):

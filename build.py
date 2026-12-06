@@ -20,7 +20,8 @@ PYTHON_VERSIONS = {"3.12.14", "3.13.17"}
 BROWSER_COMPONENTS = ("chromium", "ffmpeg", "winldd")
 DESKTOP_FILES = (
     "quota_guard/assets/whale-icon.ico", "quota_guard/assets/whale-icon.png",
-    "quota_guard/assets/whale-banner.png", "third_party/deepseek-gateway/upstream.zip",
+    "quota_guard/assets/whale-banner.png", "quota_guard/assets/feiyu-mesh.json.gz",
+    "third_party/deepseek-gateway/upstream.zip",
     "third_party/deepseek-gateway/LICENSE", "third_party/deepseek-gateway/requirements-local.txt",
     "third_party/deepseek-gateway/启动本机网关.cmd",
 )

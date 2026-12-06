@@ -40,6 +40,30 @@ class InstallerBuildTests(unittest.TestCase):
                           ('operator-ai/asset-lock.json', 'local-ai/asset-lock.json',
                            '_internal/browser-runtime/chrome.exe')})
 
+    def test_installed_desktop_manifest_distinguishes_legacy_and_new_resources(self):
+        from tools.verify_windows_install import DEV11_DESKTOP, DEV12_DESKTOP, installed_desktop_resources
+
+        manifest = {}
+        for name in DEV12_DESKTOP:
+            path = self.root / '_internal' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            manifest[name] = sha256(path.read_bytes()).hexdigest()
+        legacy = {name: manifest[name] for name in DEV11_DESKTOP}
+        self.assertEqual((len(legacy), len(manifest)), (7, 8))
+        def check_version(revision, **values):
+            return installed_desktop_resources(self.root, {'application_version': '0.2.0a3.dev' + str(revision),
+                                                          **values})
+        self.assertIsNone(check_version(10))
+        self.assertEqual(check_version(11, desktop_resources_sha256=legacy), legacy)
+        self.assertEqual(check_version(12, desktop_resources_sha256=manifest), manifest)
+        for revision, names in ((11, None), (12, None), (12, legacy), (12, manifest | {'unexpected': ''})):
+            with self.subTest(revision=revision, count=len(names or {})), self.assertRaises(RuntimeError):
+                check_version(revision, desktop_resources_sha256=names)
+        (self.root / '_internal/quota_guard/assets/feiyu-mesh.json.gz').write_bytes(b'corrupted')
+        with self.assertRaises(RuntimeError):
+            check_version(12, desktop_resources_sha256=manifest)
+
     def test_version_directory_and_payload_are_bound_to_the_verified_zip(self):
         length, digest, version, release = read_package(self.zip, self.report)
         self.assertEqual((length, digest, version), (self.zip.stat().st_size, self.digest, '0.2.0a3.dev10'))

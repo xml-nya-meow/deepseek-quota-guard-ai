@@ -247,6 +247,18 @@ class ActivityReportFrame(ttk.Frame):
         self._events = records
         self._render(selection=selection)
 
+    @property
+    def event_count(self):
+        return len(self._events)
+
+    @staticmethod
+    def _is_fee_event(event):
+        return event.get('kind') in {'snapshot', 'quota_triggered'}
+
+    @property
+    def fee_event_count(self):
+        return sum(self._is_fee_event(record) for record in self._events.values())
+
     def _render(self, *_change, selection=None):
         selection = self.tree.selection() if selection is None else selection
         self.tree.delete(*self.tree.get_children())
@@ -257,7 +269,7 @@ class ActivityReportFrame(ttk.Frame):
             event = self._events[iid]
             kind = str(event.get("kind") or "")
             operation = event_operation(event)
-            financial = kind in {"snapshot", "quota_triggered"}
+            financial = self._is_fee_event(event)
             action = bool(operation) or kind == "action" or kind.startswith("responsibility_")
             if ((category == "待核实" and iid not in self._unresolved)
                     or (category == "费用与额度" and not financial)

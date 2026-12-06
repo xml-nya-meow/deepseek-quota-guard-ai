@@ -196,40 +196,142 @@ namespace DeepSeekQuotaSetup {
                 if (process == null) throw new IOException("未能启动应用。");
             }
         }
-        static void Shortcut(Paths paths) {
-            // A pre-existing unrelated shortcut with the same display name survives.
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileIdentity {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+                                                       out FileIdentity information);
+        // WScript.Shell loses .lnk names outside the system ANSI code page. Use the
+        // Unicode Shell Link interface for both the visible filename and the executable.
+        [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+        class ShellLink {}
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int length, IntPtr data, uint flags);
+            void GetIDList(out IntPtr list);
+            void SetIDList(IntPtr list);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, int length);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int length);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, int length);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetHotkey(out short hotkey);
+            void SetHotkey(short hotkey);
+            void GetShowCmd(out int command);
+            void SetShowCmd(int command);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int length, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr window, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+        }
+        static bool IsOwnedShortcut(string path, string target) {
+            var link = (IShellLinkW)new ShellLink();
+            try {
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(path, 0);
+                var text = new StringBuilder(32768);
+                link.GetArguments(text, text.Capacity);
+                if (text.ToString() != "--launch-installed") return false;
+                text.Length = 0;
+                const uint rawPath = 4;
+                link.GetPath(text, text.Capacity, IntPtr.Zero, rawPath);
+                return SameLauncher(text.ToString(), target);
+            } finally { Marshal.FinalReleaseComObject(link); }
+        }
+        static void WriteShortcut(string path, string target, bool existing) {
+            var link = (IShellLinkW)new ShellLink();
+            try {
+                var file = (System.Runtime.InteropServices.ComTypes.IPersistFile)link;
+                if (existing) {
+                    file.Load(path, 0);
+                    var icon = new StringBuilder(32768);
+                    int index;
+                    link.GetIconLocation(icon, icon.Capacity, out index);
+                    if (icon.Length == 0) link.SetIconLocation(target, 0);
+                } else {
+                    link.SetArguments("--launch-installed");
+                    link.SetWorkingDirectory(Path.GetDirectoryName(target));
+                    link.SetDescription(Title);
+                    link.SetIconLocation(target, 0);
+                }
+                link.SetPath(target);
+                file.Save(path, true);
+            } finally { Marshal.FinalReleaseComObject(link); }
+        }
+        static bool SameLauncher(string candidate, string target) {
+            if (string.IsNullOrWhiteSpace(candidate)) return false;
+            candidate = Environment.ExpandEnvironmentVariables(candidate);
+            if (!string.Equals(Path.GetPathRoot(candidate), Path.GetPathRoot(target),
+                               StringComparison.OrdinalIgnoreCase)) return false;
+            if (Same(candidate, target)) return true;
+            // The shell can return a short name or another hard link to the old launcher.
+            Plain(candidate);
+            FileIdentity a, b;
+            const FileShare share = FileShare.ReadWrite | FileShare.Delete;
+            using (var first = File.Open(target, FileMode.Open, FileAccess.Read, share))
+            using (var second = File.Open(candidate, FileMode.Open, FileAccess.Read, share))
+                return GetFileInformationByHandle(first.SafeFileHandle, out a) &&
+                       GetFileInformationByHandle(second.SafeFileHandle, out b) &&
+                       (a.IndexHigh != 0 || a.IndexLow != 0) &&
+                       a.Volume == b.Volume && a.IndexHigh == b.IndexHigh && a.IndexLow == b.IndexLow;
+        }
+        static string ShortcutDigest(string path) {
+            using (var source = File.OpenRead(path))
+            using (var hash = SHA256.Create()) return Digest(hash.ComputeHash(source));
+        }
+        static Dictionary<string, string> OwnedShortcuts(Paths paths) {
+            var owned = new Dictionary<string, string>();
+            string target = Path.Combine(paths.Program, Launcher);
+            string desktop = paths.ShortcutDirectory();
+            if (!File.Exists(target) || !Directory.Exists(desktop)) return owned;
+            foreach (string path in Directory.EnumerateFiles(desktop, "*.lnk")) {
+                try {
+                    Plain(path);
+                    // Hold a read share until the stamp is taken, so it describes the
+                    // same shortcut whose arguments and target we just recognized.
+                    using (var original = File.OpenRead(path)) {
+                        if (IsOwnedShortcut(path, target))
+                            using (var hash = SHA256.Create()) owned[path] = Digest(hash.ComputeHash(original));
+                    }
+                } catch (IOException) {} catch (UnauthorizedAccessException) {}
+                catch (COMException) {} catch (ArgumentException) {} catch (NotSupportedException) {}
+            }
+            return owned;
+        }
+        static void Shortcut(Paths paths, Dictionary<string, string> owned) {
             string target = Path.Combine(paths.Program, Launcher);
             string desktop = paths.ShortcutDirectory();
             Directory.CreateDirectory(desktop);
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+            bool restored = false;
+            foreach (var item in owned) {
+                // Preserve the user's name, icon and other link settings. Only republish the
+                // file we actually recognized before the launcher was atomically replaced.
+                string temporary = Temporary(desktop, ".lnk");
+                try {
+                    Plain(item.Key);
+                    if (!File.Exists(item.Key)) continue;
+                    File.Copy(item.Key, temporary);
+                    if (ShortcutDigest(temporary) != item.Value) continue;
+                    WriteShortcut(temporary, target, true);
+                    Plain(item.Key);
+                    if (!File.Exists(item.Key) || ShortcutDigest(item.Key) != item.Value) continue;
+                    File.Replace(temporary, item.Key, null);
+                    restored = true;
+                } finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            }
+            if (restored) return;
             for (int i = 0; i < 50; ++i) {
                 string name = i == 0 ? Title : Title + " (" + (i + 1) + ")";
                 string path = Path.Combine(desktop, name + ".lnk");
-                if (File.Exists(path) || Directory.Exists(path)) {
-                    dynamic existing;
-                    try {
-                        Plain(path);
-                        existing = shell.CreateShortcut(path);
-                        string previous = existing.TargetPath;
-                        if (string.IsNullOrEmpty(previous) || !Same(previous, target)
-                                || (string)existing.Arguments != "--launch-installed") continue;
-                    } catch (Exception) { continue; } // Leave unrelated entries in place.
-                    string icon = existing.IconLocation;
-                    if (string.IsNullOrEmpty(icon) || icon.StartsWith(",", StringComparison.Ordinal)) {
-                        existing.IconLocation = target + ",0";
-                        existing.Save();
-                    }
-                    return;
-                }
+                if (File.Exists(path) || Directory.Exists(path)) continue;
                 string temporary = Temporary(desktop, ".lnk");
                 try {
-                    dynamic link = shell.CreateShortcut(temporary);
-                    link.TargetPath = target;
-                    link.Arguments = "--launch-installed";
-                    link.IconLocation = target + ",0";
-                    link.WorkingDirectory = paths.Program;
-                    link.Description = Title;
-                    link.Save();
+                    WriteShortcut(temporary, target, false);
                     File.Move(temporary, path);
                 } finally { if (File.Exists(temporary)) File.Delete(temporary); }
                 return;
@@ -419,8 +521,9 @@ namespace DeepSeekQuotaSetup {
                         }
                     }
                     progress(96, "正在创建桌面入口…");
+                    Dictionary<string, string> owned = OwnedShortcuts(paths);
                     InstallLauncher(paths, package, offset);
-                    Shortcut(paths);
+                    Shortcut(paths, owned);
                 }
                 string temporary = Temporary(paths.Program, ".txt");
                 try {

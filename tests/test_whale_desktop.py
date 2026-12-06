@@ -34,11 +34,11 @@ class WhaleDesktopTests(unittest.TestCase):
 
     def test_workflow_uses_bundled_art_and_keeps_gateway_separate_from_management(self):
         self.assertIsNotNone(self.home.mark)
-        self.assertIsNotNone(self.home.artwork.original)
+        self.assertTrue(self.home.observatory.mesh.winfo_exists())
         self.root.deiconify()
         self.root.update()
-        self.assertTrue(self.home.artwork.winfo_ismapped())
-        self.assertFalse(self.home.metrics.winfo_ismapped())
+        self.assertTrue(self.home.observatory.mesh.winfo_ismapped())
+        self.assertFalse(self.home.observatory.metrics.winfo_ismapped())
         self.assertEqual(self.home.primary_key, 'setup')
         self.assertEqual(self.app.review_tabs.tab(self.home.gateway_tab, 'text'), '团队网关')
         self.app.review_tabs.select(self.home.gateway_tab)
@@ -67,6 +67,32 @@ class WhaleDesktopTests(unittest.TestCase):
         self.assertEqual(review.search.get(), '测试用筛选')
         self.assertIs(self.app.buttons['start'], start)
         self.assertFalse(self.app.observing)
+
+    def test_spatial_navigation_filters_the_actual_tables_and_only_focuses_actions(self):
+        store = self.app.store
+        store.initialize(3, '90', date.today().isoformat())
+        first = Person('合成甲', Decimal('2'))
+        store.save_people([first])
+        store.bind_keys([{'name': '合成甲', 'tracking_id': 'fixture-bound'}], 'fixture-account')
+        store.save_people([first, Person('合成乙', Decimal('2')), Person('合成对照', Decimal('-1'))])
+        self.app.load_folder()
+        self.home.go('people')
+        self.home._scene_action('people.unbound')
+        self.assertEqual([self.app.tree.set(i, 'name') for i in self.app.tree.get_children()], ['合成乙'])
+        self.home._scene_action('people.bound')
+        self.assertEqual([self.app.tree.set(i, 'name') for i in self.app.tree.get_children()], ['合成甲'])
+        self.home.observatory._metric_page('fees.triggered')
+        self.assertEqual(self.home.deck.current, 'fees')
+        self.assertEqual(self.app.fee_review.filter.get(), '已达线')
+        for action in ('manage.account', 'manage.fees', 'manage.monitor', 'gateway.connection', 'gateway.upstream',
+                       'recovery.pending', 'recovery.history', 'settings.interval'):
+            self.home.go(action.split('.')[0])
+            self.home._scene_action(action)
+        self.assertEqual(self.home.deck.current, 'manage')
+        self.assertIsNone(self.home.gateway_tab.online)
+        self.assertIsNone(self.app.browser)
+        self.assertFalse(self.app.observing)
+        self.assertEqual(self.app.store.unresolved_actions(), [])
 
     def test_all_pages_detach_and_a_wheel_event_scrolls_only_its_owner(self):
         self.root.deiconify()
@@ -110,12 +136,12 @@ class WhaleDesktopTests(unittest.TestCase):
             self.root.geometry(f'{width}x640')
             appearance.apply_theme(self.root, theme)
             self.root.update()
-            self.assertEqual([v.get() for v in self.home.metric_values], ['¥100', '¥25', '1 人'])
-            self.assertTrue(self.home.metrics.winfo_ismapped())
+            self.assertEqual(list(self.home.observatory.metrics.values[:3]), ['¥100', '¥25', '1 人'])
+            self.assertTrue(self.home.observatory.metrics.winfo_ismapped())
             self.assertEqual(self.app.tree.selection(), ('0',))
             self.assertTrue(self.home.primary.winfo_ismapped())
             self.assertTrue(self.home.demo.winfo_ismapped())
-            right = self.home.action_bar.winfo_rootx() + self.home.action_bar.winfo_width()
+            right = self.home.observatory.action_bar.winfo_rootx() + self.home.observatory.action_bar.winfo_width()
             self.assertLessEqual(self.home.demo.winfo_rootx() + self.home.demo.winfo_width(), right)
             tabs = self.app.review_tabs
             self.assertLessEqual(tabs.winfo_rootx() + tabs.winfo_width(),
