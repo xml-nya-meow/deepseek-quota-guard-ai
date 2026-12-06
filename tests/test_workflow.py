@@ -8,6 +8,7 @@ import time
 import threading
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 from unittest.mock import patch
 
 from quota_guard.core import AccountMismatch, DataStore, Person, TZ, GuardError
@@ -71,6 +72,7 @@ class ControlledBrowser(OfflineBrowser):
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root', 'app', 'patches', 'mocks')
         self.temp = tempfile.TemporaryDirectory()
         self.folder = Path(self.temp.name).resolve()
         self.start = datetime.now(TZ).date().isoformat()

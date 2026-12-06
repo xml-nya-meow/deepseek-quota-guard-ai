@@ -2,6 +2,7 @@ from dataclasses import replace
 from decimal import Decimal
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 
 from quota_guard.fee_review import FeeReviewData, FeeReviewFrame
 
@@ -19,6 +20,9 @@ def review(rows):
 
 
 class FeeReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(release_tk_fixture, self)
+
     def test_amount_source_and_management_filters_follow_the_displayed_snapshot(self):
         root = tk.Tk()
         root.withdraw()

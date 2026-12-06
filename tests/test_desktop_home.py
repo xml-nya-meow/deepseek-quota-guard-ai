@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 from unittest.mock import Mock
 
 from quota_guard.core import Person, TZ
@@ -12,6 +13,7 @@ from quota_guard.ui import App
 
 class DesktopHomeTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root', 'app', 'demo')
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name)

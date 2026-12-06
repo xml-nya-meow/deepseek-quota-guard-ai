@@ -3,6 +3,7 @@ import json
 from decimal import Decimal
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 from unittest.mock import Mock
 
 from quota_guard.activity_report import ActivityReportFrame, event_title
@@ -12,6 +13,7 @@ import test_workflow as fixtures
 
 class ActivityReportTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root')
         self.root = tk.Tk()
         self.root.withdraw()
         self.addCleanup(self.root.destroy)

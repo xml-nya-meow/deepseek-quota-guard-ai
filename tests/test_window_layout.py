@@ -3,10 +3,11 @@ import tempfile
 import tkinter as tk
 from tkinter import ttk
 import unittest
+from tk_cleanup import release_tk_fixture
 from unittest.mock import Mock
 
 from isolated_app import App
-from quota_guard.window_layout import ScrollableContent, fit_window
+from quota_guard.window_layout import ScrollableContent, fit_window, watch_writes
 
 
 def descendants(widget):
@@ -17,6 +18,7 @@ def descendants(widget):
 
 class WindowLayoutTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root')
         self.temp = tempfile.TemporaryDirectory()
         self.root = tk.Tk()
         self.root.withdraw()
@@ -32,6 +34,23 @@ class WindowLayoutTests(unittest.TestCase):
     def settle(self):
         for _ in range(3):
             self.root.update()
+
+    def test_variable_trace_releases_only_the_destroyed_view(self):
+        variable = tk.StringVar(self.root)
+        first, second = ttk.Frame(self.root), ttk.Frame(self.root)
+        child = ttk.Label(first)
+        seen = []
+        watch_writes(first, variable, lambda *_: seen.append('first'))
+        watch_writes(second, variable, lambda *_: seen.append('second'))
+        child.destroy()
+        variable.set('both')
+        self.assertCountEqual(seen, ['first', 'second'])
+        first.destroy()
+        seen.clear()
+        variable.set('only second')
+        self.assertEqual(seen, ['second'])
+        second.destroy()
+        self.assertEqual(variable.trace_info(), [])
 
     def test_small_screen_does_not_receive_an_oversized_minimum(self):
         window = Mock()

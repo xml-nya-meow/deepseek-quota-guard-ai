@@ -7,6 +7,7 @@ from threading import Thread
 import time
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 from unittest.mock import patch
 
 from quota_guard.gateway import ASSETS, DEPLOY_FOLDER, GatewayConfig, check_health, export_deployment, web_address
@@ -89,6 +90,7 @@ class GatewayTests(unittest.TestCase):
                 self.assertFalse((fake/DEPLOY_FOLDER).exists())
 
     def test_tab_is_idle_until_requested_and_opens_chosen_admin(self):
+        self.addCleanup(release_tk_fixture, self)
         with TemporaryDirectory() as folder, fixture_server() as (address, requests):
             root = tk.Tk()
             root.withdraw()

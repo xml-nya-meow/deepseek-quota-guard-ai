@@ -5,6 +5,7 @@ import tempfile
 import tkinter as tk
 from tkinter import ttk
 import unittest
+from tk_cleanup import release_tk_fixture
 
 from quota_guard import appearance
 from quota_guard.core import Person
@@ -13,6 +14,7 @@ from quota_guard.ui import App
 
 class WhaleDesktopTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root', 'app', 'home')
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         base = Path(scratch.name)

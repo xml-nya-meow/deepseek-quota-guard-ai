@@ -277,15 +277,15 @@ def _verify_initial_review(app, store, platform, amount, *, allow_split_reads=Fa
     review = app.fee_review
     _check(app.review_tabs.tab(app.review_tabs.select(), 'text') == '费用核对', 'REVIEW_TAB_NOT_SELECTED')
     _check(review.data.identity_current and review.data.fees_current, 'REVIEW_EVIDENCE_NOT_CURRENT')
-    item = next(i for i in review.tree.get_children() if review.tree.item(i, 'values')[0] == 'Cedar')
+    item = next(i for i in review.tree.get_children() if review.tree.set(i, 'name') == 'Cedar')
     review.tree.selection_set(item)
     review.tree.event_generate('<<TreeviewSelect>>')
     app.root.update()
     values = review.tree.item(item, 'values')
     row = next(r for r in store.read_evaluation() if r['name'] == 'Cedar')
     _check(review.target_id.get() == row['tracking_id'] == platform.target_id, 'REVIEW_ID_MISMATCH')
-    _check(row['spent'] == Decimal(values[1]) == Decimal(amount), 'DISPLAYED_OR_SAVED_COST_MISMATCH')
-    _check(row['complete'] and row['amount'] == Decimal('1.00') and values[-1] == '额度内',
+    _check(row['spent'] == Decimal(review.tree.set(item, 'spent')) == Decimal(amount), 'DISPLAYED_OR_SAVED_COST_MISMATCH')
+    _check(row['complete'] and row['amount'] == Decimal('1.00') and review.tree.set(item, 'state') == '额度内',
            'FIRST_READ_NOT_BELOW_LIMIT')
     _check(review.data.counts() == (1, 1, 0, 0), 'REVIEW_ROSTER_MISMATCH')
     _check(not app.observing and not app.automatic and store.current_snapshot_id(), 'REVIEW_ALREADY_ACTIVE')

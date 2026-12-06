@@ -1,6 +1,7 @@
 import tempfile
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from quota_guard.ui import App
 
 class WorkspaceOperationsTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root', 'app', 'views')
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         home = Path(scratch.name)

@@ -13,6 +13,7 @@ import tempfile
 import time
 import tkinter as tk
 import unittest
+from tk_cleanup import release_tk_fixture
 from unittest.mock import patch
 
 from openpyxl import load_workbook
@@ -265,6 +266,7 @@ class _OfflineTargetLock:
 @unittest.skipUnless(os.name == "nt", "The application GUI and folder locks target Windows")
 class RecoveryGuiTests(_LedgerFixture, unittest.TestCase):
     def setUp(self):
+        self.addCleanup(release_tk_fixture, self, 'root', 'app', 'patchers', 'dialogs')
         super().setUp()
         self.root = None
         self.app = None
