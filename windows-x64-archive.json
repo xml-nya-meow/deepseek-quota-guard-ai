@@ -1,0 +1,62 @@
+[
+  {
+    "version": "0.2.0a3.dev13",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev13-Windows-x64.zip",
+    "size": 3234289560,
+    "sha256": "659b188ba50e73cd2a4a932315515968cd6d23842195816e4bbdba644f79f800"
+  },
+  {
+    "version": "0.2.0a3.dev13",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev13-Windows-x64-Setup.exe",
+    "size": 3234757528,
+    "sha256": "cef341002bf281407d68437d6f5664ec109ede0736d9091716735ac929555ad7"
+  },
+  {
+    "version": "0.2.0a3.dev14",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev14-Windows-x64.zip",
+    "size": 3234297267,
+    "sha256": "378f9e330e3bfad7f92bee658e08dbbb6a9befcb07d64de17bc025e0c00f2bd6"
+  },
+  {
+    "version": "0.2.0a3.dev14",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev14-Windows-x64-Setup.exe",
+    "size": 3234765235,
+    "sha256": "0de1a15c59d56310c08d988da097551801b19692c47326f887f5b1169f501c73"
+  },
+  {
+    "version": "0.2.0a3.dev15",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev15-Windows-x64.zip",
+    "size": 3234318541,
+    "sha256": "8ecb826e6a128bfeb69c88255173d5b5294f8867180135156315d1a1aca93d80"
+  },
+  {
+    "version": "0.2.0a3.dev16",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev16-Windows-x64.zip",
+    "size": 3234334405,
+    "sha256": "20028407738db740d4a8c9c665686c44c642a44bcef925718620f26991cfc047"
+  },
+  {
+    "version": "0.2.0a3.dev16",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev16-Windows-x64-Setup.exe",
+    "size": 3234802373,
+    "sha256": "82304543c5cec88a3df80fe5dbbb98b034b8b3743d3f73fe7733aee2040126ce"
+  },
+  {
+    "version": "0.2.0a3.dev17",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev17-Windows-x64.zip",
+    "size": 3234343800,
+    "sha256": "d0f3199f184087bcdea44eed5df861b7947067715852365f4e67a1234be062e1"
+  },
+  {
+    "version": "0.2.0a3.dev17",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev17-Windows-x64-Setup.exe",
+    "size": 3234811768,
+    "sha256": "95a34bac90ebf4189e1500eb0fa4227c4d0df7d9ab2378b5721933eb7b2d1190"
+  },
+  {
+    "version": "0.2.0a3.dev18",
+    "filename": "DeepSeekQuotaGuardAI-0.2.0a3.dev18-Windows-x64-Setup.exe",
+    "size": 3234876734,
+    "sha256": "ba91658b023d5215e4d165f151d1c4d1ecf6e9d7f81eb1798ba063f292dc2d98"
+  }
+]
